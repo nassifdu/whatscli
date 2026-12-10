@@ -572,7 +572,7 @@ func LoadShortcuts() {
 // prints help to chat view
 func PrintHelp() {
 	cmdPrefix := config.Config.General.CmdPrefix
-	fmt.Fprintln(textView, "[-::u]Keys:[-::-]")
+	fmt.Fprintln(textView, "[-::u]Keys:[-::U]")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "Global")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.NextChat, "/", config.Config.Keymap.PrevChat, "[::-] = Next/previous chat")
@@ -604,7 +604,7 @@ func PrintHelp() {
 func PrintCommands() {
 	cmdPrefix := config.Config.General.CmdPrefix
 	fmt.Fprintln(textView, "")
-	fmt.Fprintln(textView, "[-::u]Commands:[-::-]")
+	fmt.Fprintln(textView, "[-::u]Commands:[-::U]")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "[-::-]Global[-::-]")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"connect [::-]or[::b]", config.Config.Keymap.CommandConnect, "[::-] = (Re)Connect to server")
