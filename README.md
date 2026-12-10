@@ -1,5 +1,16 @@
 # whatscli
 
+> **This is a fork of [normen/whatscli](https://github.com/normen/whatscli)** with the following changes:
+>
+> - Rebuilt against the latest `whatsmeow`, which fixes the `err-client-outdated` login error
+> - [Miasma](https://github.com/xero/miasma.nvim) colour theme by default; colours accept `#rrggbb` hex values
+> - Mouse capture is off by default so the terminal can select and copy text (`/mouse` or `mouse = true` under `[ui]` to toggle)
+> - Much faster loading: cached contact lookups, batched redraws and chat-list rebuilds, SQLite WAL
+> - Opening big groups no longer freezes the UI: chat switching is non-blocking and only the latest 500 messages render (`max_display_messages` under `[general]`)
+> - Panics are caught and written to `crash.log` in the config folder; reconnecting no longer leaves a stale connection running
+>
+> Build from source with `go build -o whatscli .` (the upstream release binaries are not built from this fork).
+
 A command line interface for WhatsApp, based on [go-whatsmeow](https://github.com/tulir/whatsmeow) and [tview](https://github.com/rivo/tview)
 
 ![whatscli-screenshot](/doc/screenshot.png?raw=true "WhatsCLI 0.6.5")
