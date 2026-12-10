@@ -52,16 +52,54 @@ func resizeInput() {
 	}
 	lines := 0
 	for _, line := range strings.Split(textInput.GetText(), "\n") {
-		w := uniseg.StringWidth(line)
-		lines += w/width + 1
+		lines += wrappedLines(line, width)
 	}
-	if lines < 1 {
-		lines = 1
+	height := lines
+	if height < 1 {
+		height = 1
 	}
-	if lines > 6 {
-		lines = 6
+	if height > maxInputLines {
+		height = maxInputLines
 	}
-	layout.SetRows(1, 0, lines)
+	layout.SetRows(1, 0, height)
+	// the text area keeps the scroll offset it had at its old height, which
+	// hides the first lines and leaves empty space below: clamp it
+	row, _ := textInput.GetOffset()
+	maxRow := lines - height
+	if maxRow < 0 {
+		maxRow = 0
+	}
+	if row > maxRow {
+		textInput.SetOffset(maxRow, 0)
+	}
+}
+
+const maxInputLines = 6
+
+// counts the screen rows a line takes when word-wrapped to width (the cursor
+// needs one extra cell at the end of a full row)
+func wrappedLines(line string, width int) int {
+	rows, cur := 1, 0
+	for i, word := range strings.Split(line, " ") {
+		w := uniseg.StringWidth(word)
+		if i > 0 {
+			w++ // the space before the word
+		}
+		if cur+w > width && cur > 0 {
+			rows++
+			w = uniseg.StringWidth(word)
+			cur = 0
+		}
+		for w > width { // a word longer than the row is broken
+			rows++
+			w -= width
+		}
+		cur += w
+	}
+	if cur >= width {
+		rows++
+	}
+	return rows
 }
 
 // resolves a colour name or #rrggbb hex value from the config
@@ -189,26 +227,15 @@ func main() {
 			textInput.SetText("", true)
 			return nil
 		}
-		if key == tcell.KeyUp || key == tcell.KeyDown {
-			switch {
-			case mods&tcell.ModAlt != 0:
-				// Option+Up/Down: move the cursor between input lines
-				return tcell.NewEventKey(key, 0, tcell.ModNone)
-			case mods&tcell.ModShift != 0:
-				// Shift+Up/Down: scroll the chat history
-				offset, _ := textView.GetScrollOffset()
-				if key == tcell.KeyUp {
-					offset -= 3
-				} else {
-					offset += 3
-				}
-				textView.ScrollTo(offset, 0)
-			default:
-				// Up/Down: select chat without leaving the input
-				if handler := treeView.InputHandler(); handler != nil {
-					handler(event, func(p tview.Primitive) {})
-				}
+		// Shift+Up/Down scroll the chat history; plain Up/Down move in the input
+		if (key == tcell.KeyUp || key == tcell.KeyDown) && mods&tcell.ModShift != 0 {
+			offset, _ := textView.GetScrollOffset()
+			if key == tcell.KeyUp {
+				offset -= 3
+			} else {
+				offset += 3
 			}
+			textView.ScrollTo(offset, 0)
 			return nil
 		}
 		if key == tcell.KeyPgDn || key == tcell.KeyPgUp {
@@ -296,6 +323,16 @@ func handleFocusContacts(ev *tcell.EventKey) *tcell.EventKey {
 		app.SetFocus(treeView)
 	}
 	return nil
+}
+
+// moves the chat selection without taking focus from the input
+func handleChatMove(key tcell.Key) func(ev *tcell.EventKey) *tcell.EventKey {
+	return func(ev *tcell.EventKey) *tcell.EventKey {
+		if handler := treeView.InputHandler(); handler != nil {
+			handler(tcell.NewEventKey(key, 0, tcell.ModNone), func(p tview.Primitive) {})
+		}
+		return nil
+	}
 }
 
 func handleSwitchPanels(ev *tcell.EventKey) *tcell.EventKey {
@@ -451,8 +488,20 @@ func LoadShortcuts() {
 	if err := keyBindings.Set(config.Config.Keymap.FocusChats, handleFocusContacts); err != nil {
 		PrintErrorMsg("focus_contacts:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.SwitchPanels, handleSwitchPanels); err != nil {
-		PrintErrorMsg("switch_panels:", err)
+	if config.Config.Keymap.SwitchPanels != "" {
+		if err := keyBindings.Set(config.Config.Keymap.SwitchPanels, handleSwitchPanels); err != nil {
+			PrintErrorMsg("switch_panels:", err)
+		}
+	}
+	if config.Config.Keymap.NextChat != "" {
+		if err := keyBindings.Set(config.Config.Keymap.NextChat, handleChatMove(tcell.KeyDown)); err != nil {
+			PrintErrorMsg("next_chat:", err)
+		}
+	}
+	if config.Config.Keymap.PrevChat != "" {
+		if err := keyBindings.Set(config.Config.Keymap.PrevChat, handleChatMove(tcell.KeyUp)); err != nil {
+			PrintErrorMsg("prev_chat:", err)
+		}
 	}
 	if err := keyBindings.Set(config.Config.Keymap.CommandRead, handleCommand("read")); err != nil {
 		PrintErrorMsg("command_read:", err)
@@ -526,11 +575,14 @@ func PrintHelp() {
 	fmt.Fprintln(textView, "[-::u]Keys:[-::-]")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "Global")
-	fmt.Fprintln(textView, "[::b] Up/Down[::-] = Select chat")
-	fmt.Fprintln(textView, "[::b] Enter[::-] = Send,[::b] Alt+Enter[::-] or[::b] Ctrl+J[::-] = New line")
-	fmt.Fprintln(textView, "[::b] Option+Up/Down[::-] = Move between input lines")
+	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.NextChat, "/", config.Config.Keymap.PrevChat, "[::-] = Next/previous chat")
+	fmt.Fprintln(textView, "[::b] Enter[::-] = Send,[::b] Option+Enter[::-] or[::b] Ctrl+J[::-] = New line")
+	fmt.Fprintln(textView, "[::b] Up/Down[::-] = Move between input lines")
 	fmt.Fprintln(textView, "[::b] Shift+Up/Down, PgUp/PgDn[::-] = Scroll history")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.SwitchPanels, "[::-] = Switch input/chats")
+	if config.Config.Keymap.SwitchPanels != "" {
+		fmt.Fprintln(textView, "[::b]", config.Config.Keymap.SwitchPanels, "[::-] = Switch input/chats")
+	}
+	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusChats, "[::-] = Focus chat list")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusMessages, "[::-] = Focus message panel")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.CommandQuit, "[::-] = Exit app")
 	fmt.Fprintln(textView, "")

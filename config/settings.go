@@ -33,6 +33,8 @@ type General struct {
 
 type Keymap struct {
 	SwitchPanels    string
+	NextChat        string
+	PrevChat        string
 	FocusMessages   string
 	FocusInput      string
 	FocusChats      string
@@ -86,7 +88,9 @@ var Config = IniFile{
 		MaxDisplayMessages:  500,
 	},
 	&Keymap{
-		SwitchPanels:    "Tab",
+		SwitchPanels:    "",
+		NextChat:        "Tab",
+		PrevChat:        "Shift+Tab",
 		FocusMessages:   "Ctrl+w",
 		FocusInput:      "Ctrl+Space",
 		FocusChats:      "Ctrl+e",
