@@ -16,6 +16,7 @@ import (
 	"github.com/normen/whatscli/config"
 	"github.com/normen/whatscli/messages"
 	"github.com/rivo/tview"
+	"github.com/rivo/uniseg"
 	"github.com/skratchdot/open-golang/open"
 	"github.com/zyedidia/clipboard"
 )
@@ -28,7 +29,8 @@ var curRegions []messages.Message
 
 var textView *tview.TextView
 var treeView *tview.TreeView
-var textInput *tview.InputField
+var textInput *tview.TextArea
+var layout *tview.Grid
 var topBar *tview.TextView
 var infoBar *tview.TextView
 
@@ -41,6 +43,26 @@ var keyBindings *cbind.Configuration
 
 var uiHandler messages.UiMessageHandler
 var mouseEnabled = config.Config.Ui.Mouse
+
+// resizes the input row to fit the (wrapped) text, between 1 and 6 lines
+func resizeInput() {
+	_, _, width, _ := textInput.GetInnerRect()
+	if width <= 0 {
+		return
+	}
+	lines := 0
+	for _, line := range strings.Split(textInput.GetText(), "\n") {
+		w := uniseg.StringWidth(line)
+		lines += w/width + 1
+	}
+	if lines < 1 {
+		lines = 1
+	}
+	if lines > 6 {
+		lines = 6
+	}
+	layout.SetRows(1, 0, lines)
+}
 
 // resolves a colour name or #rrggbb hex value from the config
 func col(name string) tcell.Color {
@@ -115,6 +137,7 @@ func main() {
 
 	sideBarWidth := config.Config.Ui.ChatSidebarWidth
 	gridLayout := tview.NewGrid()
+	layout = gridLayout
 	gridLayout.SetRows(1, 0, 1)
 	gridLayout.SetColumns(sideBarWidth, 0, sideBarWidth)
 	gridLayout.SetBorders(true)
@@ -142,31 +165,59 @@ func main() {
 
 	PrintHelp()
 
-	textInput = tview.NewInputField()
-	textInput.SetBackgroundColor(col(config.Config.Colors.Background))
-	textInput.SetFieldBackgroundColor(col(config.Config.Colors.InputBackground))
-	textInput.SetFieldTextColor(col(config.Config.Colors.InputText))
-	textInput.SetChangedFunc(func(change string) {
-		sndTxt = change
+	textInput = tview.NewTextArea()
+	textInput.SetWrap(true)
+	textInput.SetBackgroundColor(col(config.Config.Colors.InputBackground))
+	textInput.SetTextStyle(tcell.StyleDefault.
+		Background(col(config.Config.Colors.InputBackground)).
+		Foreground(col(config.Config.Colors.InputText)))
+	textInput.SetChangedFunc(func() {
+		sndTxt = textInput.GetText()
+		resizeInput()
 	})
-	textInput.SetDoneFunc(EnterCommand)
 	textInput.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		// Up/Down move through the chat list without leaving the input
-		if event.Key() == tcell.KeyDown || event.Key() == tcell.KeyUp {
-			if handler := treeView.InputHandler(); handler != nil {
-				handler(event, func(p tview.Primitive) {})
+		key, mods := event.Key(), event.Modifiers()
+		// Enter sends, Alt+Enter / Ctrl+J add a new line
+		if key == tcell.KeyEnter && mods&tcell.ModAlt == 0 {
+			EnterCommand(tcell.KeyEnter)
+			return nil
+		}
+		if key == tcell.KeyEnter || key == tcell.KeyCtrlJ {
+			return tcell.NewEventKey(tcell.KeyEnter, '\n', tcell.ModNone)
+		}
+		if key == tcell.KeyEscape {
+			textInput.SetText("", true)
+			return nil
+		}
+		if key == tcell.KeyUp || key == tcell.KeyDown {
+			switch {
+			case mods&(tcell.ModCtrl|tcell.ModAlt) != 0:
+				// Ctrl/Option+Up/Down: move the cursor between input lines
+				return tcell.NewEventKey(key, 0, tcell.ModNone)
+			case mods&tcell.ModShift != 0:
+				// Shift+Up/Down: scroll the chat history
+				offset, _ := textView.GetScrollOffset()
+				if key == tcell.KeyUp {
+					offset -= 3
+				} else {
+					offset += 3
+				}
+				textView.ScrollTo(offset, 0)
+			default:
+				// Up/Down: select chat without leaving the input
+				if handler := treeView.InputHandler(); handler != nil {
+					handler(event, func(p tview.Primitive) {})
+				}
 			}
 			return nil
 		}
-		if event.Key() == tcell.KeyPgDn {
+		if key == tcell.KeyPgDn || key == tcell.KeyPgUp {
 			offset, _ := textView.GetScrollOffset()
-			offset += 10
-			textView.ScrollTo(offset, 0)
-			return nil
-		}
-		if event.Key() == tcell.KeyPgUp {
-			offset, _ := textView.GetScrollOffset()
-			offset -= 10
+			if key == tcell.KeyPgUp {
+				offset -= 10
+			} else {
+				offset += 10
+			}
 			textView.ScrollTo(offset, 0)
 			return nil
 		}
@@ -282,7 +333,7 @@ func handleCopyUser(ev *tcell.EventKey) *tcell.EventKey {
 
 func handlePasteUser(ev *tcell.EventKey) *tcell.EventKey {
 	if clip, err := safeReadClipboard(); err == nil {
-		textInput.SetText(textInput.GetText() + " " + clip)
+		textInput.SetText(textInput.GetText()+" "+clip, true)
 	} else {
 		PrintError(err)
 	}
@@ -476,7 +527,9 @@ func PrintHelp() {
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "Global")
 	fmt.Fprintln(textView, "[::b] Up/Down[::-] = Select chat")
-	fmt.Fprintln(textView, "[::b] PgUp/PgDn[::-] = Scroll history")
+	fmt.Fprintln(textView, "[::b] Enter[::-] = Send,[::b] Alt+Enter[::-] or[::b] Ctrl+J[::-] = New line")
+	fmt.Fprintln(textView, "[::b] Ctrl/Opt+Up/Down[::-] = Move between input lines")
+	fmt.Fprintln(textView, "[::b] Shift+Up/Down, PgUp/PgDn[::-] = Scroll history")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.SwitchPanels, "[::-] = Switch input/chats")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusMessages, "[::-] = Focus message panel")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.CommandQuit, "[::-] = Exit app")
@@ -537,18 +590,18 @@ func EnterCommand(key tcell.Key) {
 		return
 	}
 	if key == tcell.KeyEsc {
-		textInput.SetText("")
+		textInput.SetText("", true)
 		return
 	}
 	cmdPrefix := config.Config.General.CmdPrefix
 	if sndTxt == cmdPrefix+"help" {
 		PrintHelp()
-		textInput.SetText("")
+		textInput.SetText("", true)
 		return
 	}
 	if sndTxt == cmdPrefix+"commands" {
 		PrintCommands()
-		textInput.SetText("")
+		textInput.SetText("", true)
 		return
 	}
 	if sndTxt == cmdPrefix+"quit" {
@@ -563,7 +616,7 @@ func EnterCommand(key tcell.Key) {
 		} else {
 			PrintText("mouse off: select and copy text with the terminal")
 		}
-		textInput.SetText("")
+		textInput.SetText("", true)
 		return
 	}
 	if strings.HasPrefix(sndTxt, cmdPrefix) {
@@ -575,12 +628,12 @@ func EnterCommand(key tcell.Key) {
 			params = cmdParts[1:]
 		}
 		sessionManager.CommandChannel <- messages.Command{cmd, params}
-		textInput.SetText("")
+		textInput.SetText("", true)
 		return
 	}
 	if currentReceiver.Id == "" {
 		PrintText("no receiver")
-		textInput.SetText("")
+		textInput.SetText("", true)
 		return
 	}
 	// no command, send as message
@@ -589,7 +642,7 @@ func EnterCommand(key tcell.Key) {
 		Params: []string{currentReceiver.Id, sndTxt},
 	}
 	sessionManager.CommandChannel <- msg
-	textInput.SetText("")
+	textInput.SetText("", true)
 }
 
 // get the next message id to select (highlighted + offset)
