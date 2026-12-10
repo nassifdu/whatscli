@@ -57,6 +57,8 @@ type Keymap struct {
 type Ui struct {
 	ChatSidebarWidth int
 	Mouse            bool
+	Theme            string
+	Transparent      bool
 }
 
 type Colors struct {
@@ -111,26 +113,13 @@ var Config = IniFile{
 		MessageShow:     "s",
 	},
 	&Ui{
-		ChatSidebarWidth: 30,
+		ChatSidebarWidth: 32,
 		Mouse:            false,
+		Theme:            "miasma",
+		Transparent:      true,
 	},
-	&Colors{
-		// Miasma (xero/miasma.nvim)
-		Background:      "#222222",
-		Text:            "#c2c2b0",
-		ForwardedText:   "#bb7744",
-		ListHeader:      "#d7c483",
-		ListContact:     "#5f875f",
-		ListGroup:       "#c9a554",
-		ChatContact:     "#78824b",
-		ChatMe:          "#c9a554",
-		Borders:         "#685742",
-		InputBackground: "#333333",
-		InputText:       "#c2c2b0",
-		UnreadCount:     "#bb7744",
-		Positive:        "#5f875f",
-		Negative:        "#b36d43",
-	},
+	// all empty: colours come from ui.theme; set any of these to override it
+	&Colors{},
 }
 
 func InitConfig() {
@@ -170,6 +159,8 @@ func InitConfig() {
 	if err != nil {
 		fmt.Print(err.Error())
 	}
+	colorOverrides = *Config.Colors
+	ApplyTheme(Config.Ui.Theme)
 }
 
 func GetConfigFilePath() string {

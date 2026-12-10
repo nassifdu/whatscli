@@ -262,11 +262,24 @@ func (md *MessageDatabase) AddContact(contact Contact) {
 
 // GetChatIds returns chats sorted by most recent message first.
 func (md *MessageDatabase) GetChatIds() []Chat {
+	// lock order matches the writers: messages, then chats
+	md.messageLock.RLock()
+	defer md.messageLock.RUnlock()
 	md.chatLock.RLock()
 	defer md.chatLock.RUnlock()
 
 	allChats := make([]Chat, 0, len(md.chats))
 	for _, chat := range md.chats {
+		var last *Message
+		msgs := md.messages[chat.Id]
+		for i := range msgs {
+			if last == nil || msgs[i].Timestamp >= last.Timestamp {
+				last = &msgs[i]
+			}
+		}
+		if last != nil {
+			chat.Preview, chat.PreviewFromMe = last.Text, last.FromMe
+		}
 		allChats = append(allChats, chat)
 	}
 	sort.Slice(allChats, func(i, j int) bool {

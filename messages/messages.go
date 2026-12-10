@@ -86,6 +86,9 @@ type Chat struct {
 	Unread  int
 	//TODO: convert to uint64
 	LastMessage int64
+	// filled by GetChatIds for the chat list, not stored
+	Preview       string
+	PreviewFromMe bool
 }
 
 type Contact struct {
