@@ -93,7 +93,7 @@ func stripMediaPrefix(text string) string {
 // message body as tagged text (before wrapping)
 func messageBody(msg *messages.Message) string {
 	if m, ok := mediaLabels[msg.Kind]; ok {
-		rest := tview.Escape(stripMediaPrefix(msg.Text))
+		rest := tview.Escape(clean(stripMediaPrefix(msg.Text)))
 		label := fg(config.T.Accent2) + m[0] + " " + m[1] + "[-]"
 		if rest != "" {
 			return label + "  " + rest
@@ -103,12 +103,84 @@ func messageBody(msg *messages.Message) string {
 	if msg.Text == "[message revoked]" {
 		return fg(config.T.Muted) + "[::i]message deleted[::I][-]"
 	}
-	return tview.Escape(msg.Text)
+	return tview.Escape(clean(msg.Text))
+}
+
+// Emoji written with the emoji variation selector (U+FE0F), like 🖥️ or ❤️,
+// are one column wide to tcell but two to tview and most terminals. That
+// mismatch shifts rows and leaves stray characters behind, so drop it.
+func clean(s string) string {
+	return strings.ReplaceAll(s, "\uFE0F", "")
+}
+
+// cuts a plain string to at most w screen columns, adding … when cut
+func truncate(s string, w int) string {
+	if uniseg.StringWidth(s) <= w {
+		return s
+	}
+	out, used := "", 0
+	g := uniseg.NewGraphemes(s)
+	for g.Next() {
+		cw := g.Width()
+		if used+cw > w-1 {
+			break
+		}
+		out += g.Str()
+		used += cw
+	}
+	return out + "…"
+}
+
+// two-column delivery mark for your own messages
+func statusMark(st messages.MessageStatus) string {
+	t := config.T
+	set, ok := config.ReceiptStyles[config.Config.Ui.Receipts]
+	if !ok {
+		set = config.ReceiptStyles["circles"]
+	}
+	switch st {
+	case messages.StatusPending:
+		return fg(t.Muted) + "◌[-]"
+	case messages.StatusSent:
+		return fg(t.Muted) + set[0] + "[-]"
+	case messages.StatusDelivered:
+		// checks only differ by colour, so delivered is brighter than sent
+		if set[0] == set[1] {
+			return fg(t.Fg) + set[1] + "[-]"
+		}
+		return fg(t.Muted) + set[1] + "[-]"
+	case messages.StatusRead, messages.StatusPlayed:
+		return fg(t.Accent) + set[2] + "[-]"
+	}
+	return " "
+}
+
+// background tag for your own message blocks ("" when the theme has none)
+func panelBg() string {
+	if config.T.Panel == "" {
+		return ""
+	}
+	return "[:" + config.T.Panel + "]"
+}
+
+// one line of a message block: plain for others; for your own messages a
+// tinted panel with an accent bar, padded to the full width
+func blockLine(mine bool, content string, width int) string {
+	if !mine {
+		return content + "\n"
+	}
+	pad := width - 2 - tview.TaggedStringWidth(content)
+	if pad < 0 {
+		pad = 0
+	}
+	return panelBg() + fg(config.T.Me) + "┃[-] " + content + strings.Repeat(" ", pad) + "[-:-]\n"
 }
 
 // renders one message; prev is the message shown just before it (or nil)
 func renderMessage(prev, msg *messages.Message, width int) string {
 	var b strings.Builder
+	t := config.T
+	mine := msg.FromMe
 	newDay := prev == nil || !sameDay(prev.Timestamp, msg.Timestamp)
 	if newDay {
 		if prev != nil {
@@ -119,43 +191,74 @@ func renderMessage(prev, msg *messages.Message, width int) string {
 	}
 	newGroup := newDay || prev.FromMe != msg.FromMe || prev.ContactId != msg.ContactId ||
 		msg.Timestamp > prev.Timestamp+groupGap
+	stamp := time.Unix(int64(msg.Timestamp), 0).Format("15:04")
 	if newGroup {
 		b.WriteString("\n")
-		name, color := msg.ContactShort, senderColor(msg.ContactId)
-		if !hasLetter(name) {
-			name = msg.ContactName
+		if mine {
+			b.WriteString(blockLine(true, fg(t.Me)+"[::b]You[::B][-] "+fg(t.Muted)+stamp+"[-]", width))
+		} else {
+			name := clean(msg.ContactShort)
+			if !hasLetter(name) {
+				name = clean(msg.ContactName)
+			}
+			if !hasLetter(name) || strings.Contains(name, "@") {
+				// what WhatsApp shows for an unsaved contact: ~ and a number
+				name = "~ " + bareID(clean(msg.ContactShort))
+			}
+			b.WriteString(fg(senderColor(msg.ContactId)) + "[::b]" + tview.Escape(name) + "[::B][-] " + fg(t.Muted) + stamp + "[-]\n")
 		}
-		if !hasLetter(name) {
-			// what WhatsApp shows for an unsaved contact with an odd push name
-			name = "~ " + msg.ContactShort
-		}
-		if msg.FromMe {
-			name, color = "You", config.T.Me
-		}
-		stamp := time.Unix(int64(msg.Timestamp), 0).Format("15:04")
-		b.WriteString(fg(color) + "[::b]" + tview.Escape(name) + "[::B][-] " + fg(config.T.Muted) + stamp + "[-]\n")
+	}
+	// your own messages: bar, space, 1-column delivery mark, space;
+	// other people's start at the left edge under their coloured name
+	inner := width - 1
+	ind := ""
+	if mine {
+		inner = width - 5
+		ind = "  "
+	}
+	if inner < 10 {
+		inner = 10
 	}
 	if msg.Forwarded {
-		b.WriteString("  " + fg(config.T.Muted) + "[::i]↪ forwarded[::I][-]\n")
+		b.WriteString(blockLine(mine, ind+fg(t.Muted)+"[::i]↪ forwarded[::I][-]", width))
 	}
-	wrap := width - 2
-	if wrap < 10 {
-		wrap = 10
+	if msg.QuotedId != "" {
+		name := clean(msg.QuotedName)
+		if name == "" {
+			name = "message"
+		}
+		quote := clean(strings.Join(strings.Fields(stripMediaPrefix(msg.QuotedText)), " "))
+		room := inner - uniseg.StringWidth(name) - 3
+		if room < 4 {
+			room = 4
+		}
+		b.WriteString(blockLine(mine, ind+fg(t.Subtle)+"▎[-] "+fg(senderColor(msg.QuotedSender))+tview.Escape(name)+"[-] "+
+			fg(t.Muted)+tview.Escape(truncate(quote, room))+"[-]", width))
 	}
-	b.WriteString(`["` + msg.Id + `"]`)
-	for i, para := range strings.Split(messageBody(msg), "\n") {
-		lines := tview.WordWrap(para, wrap)
+	first := true
+	paras := strings.Split(messageBody(msg), "\n")
+	for i, para := range paras {
+		lines := tview.WordWrap(para, inner)
 		if len(lines) == 0 {
 			lines = []string{""}
 		}
 		for j, line := range lines {
-			if i > 0 || j > 0 {
-				b.WriteString("\n")
+			gutter := ind
+			if mine && first {
+				gutter = statusMark(msg.Status) + " "
 			}
-			b.WriteString("  " + strings.TrimRight(line, " "))
+			content := gutter + strings.TrimRight(line, " ")
+			if first {
+				content = gutter + `["` + msg.Id + `"]` + strings.TrimRight(line, " ")
+			}
+			last := i == len(paras)-1 && j == len(lines)-1
+			if last {
+				content += `[""]`
+			}
+			b.WriteString(blockLine(mine, content, width))
+			first = false
 		}
 	}
-	b.WriteString(`[""]` + "\n")
 	return b.String()
 }
 
@@ -241,7 +344,7 @@ func hasLetter(s string) bool {
 // display name for a chat; falls back to the id without its @server part
 func chatName(c messages.Chat) string {
 	if c.Name != "" && !strings.Contains(c.Name, "@") {
-		return c.Name
+		return clean(c.Name)
 	}
 	id := c.Id
 	if i := strings.Index(id, "@"); i >= 0 {
@@ -258,9 +361,24 @@ func chatPreview(c messages.Chat) string {
 	if c.Preview == "" {
 		return tview.Escape(chatSubtitle(c))
 	}
-	p := strings.Join(strings.Fields(stripMediaPrefix(c.Preview)), " ")
+	p := strings.Join(strings.Fields(clean(stripMediaPrefix(c.Preview))), " ")
+	if p == "" { // media without a caption
+		for _, m := range mediaLabels {
+			if strings.HasPrefix(c.Preview, "["+strings.ToUpper(m[1])+"]") {
+				p = m[0] + " " + m[1]
+			}
+		}
+	}
 	if c.PreviewFromMe {
 		p = "you: " + p
 	}
 	return tview.Escape(p)
+}
+
+// "12345:26@lid" → "12345" (the user part of a JID, without device)
+func bareID(s string) string {
+	if i := strings.IndexAny(s, ":@"); i >= 0 {
+		return s[:i]
+	}
+	return s
 }

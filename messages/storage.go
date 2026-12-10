@@ -52,6 +52,13 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 		if existing.MimeType == "" && msg.MimeType != "" {
 			existing.MimeType = msg.MimeType
 		}
+		if msg.Status > existing.Status {
+			existing.Status = msg.Status
+		}
+		if existing.QuotedId == "" && msg.QuotedId != "" {
+			existing.QuotedId, existing.QuotedSender = msg.QuotedId, msg.QuotedSender
+			existing.QuotedName, existing.QuotedText = msg.QuotedName, msg.QuotedText
+		}
 		existing.Unread = existing.Unread || markUnread
 		md.messagesById[msg.Id] = existing
 		md.replaceMessageLocked(existing)
@@ -215,6 +222,30 @@ func (md *MessageDatabase) MarkChatRead(chatID string) []Message {
 	md.chatLock.Unlock()
 
 	return cleared
+}
+
+// SetMessageStatus raises the delivery status of the given messages (it never
+// goes back, e.g. from read to delivered) and returns the chats touched.
+func (md *MessageDatabase) SetMessageStatus(ids []string, status MessageStatus) []string {
+	md.messageLock.Lock()
+	defer md.messageLock.Unlock()
+	chats := []string{}
+	seen := map[string]bool{}
+	for _, id := range ids {
+		msg, ok := md.messagesById[id]
+		if !ok || msg.Status >= status {
+			continue
+		}
+		msg.Status = status
+		md.messagesById[id] = msg
+		md.replaceMessageLocked(msg)
+		md.markMsgDirty(id)
+		if !seen[msg.ChatId] {
+			seen[msg.ChatId] = true
+			chats = append(chats, msg.ChatId)
+		}
+	}
+	return chats
 }
 
 // MarkMessageRevoked updates a message to show that it was revoked.

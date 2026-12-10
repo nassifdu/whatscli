@@ -76,7 +76,26 @@ type Message struct {
 	FileName     string
 	Unread       bool
 	RawMessage   *waProto.Message
+	// delivery state of messages you sent
+	Status MessageStatus
+	// set when this message replies to another one
+	QuotedId     string
+	QuotedSender string
+	QuotedName   string
+	QuotedText   string
 }
+
+// MessageStatus follows WhatsApp's WebMessageInfo.Status numbering.
+type MessageStatus int
+
+const (
+	StatusUnknown   MessageStatus = 0
+	StatusPending   MessageStatus = 1
+	StatusSent      MessageStatus = 2
+	StatusDelivered MessageStatus = 3
+	StatusRead      MessageStatus = 4
+	StatusPlayed    MessageStatus = 5
+)
 
 // internal contact representation to abstract from message lib
 type Chat struct {

@@ -3,7 +3,10 @@
 > **This is a fork of [normen/whatscli](https://github.com/normen/whatscli)** with the following changes:
 >
 > - Rebuilt against the latest `whatsmeow`, which fixes the `err-client-outdated` login error
-> - Redesigned UI in the style of agent CLIs: no boxes, the terminal's own (transparent) background, grouped messages with day separators, chat list with previews and unread badges, rounded input box and a key-hint footer
+> - Redesigned UI in the style of agent CLIs like OpenCode: no boxes, the terminal's own (transparent) background, grouped messages with day separators, your messages in tinted panels with an accent bar, chat list with previews and unread badges, a panel input with the chat (or reply) shown under it, and a key-hint footer
+> - Delivery receipts next to your messages (sent, delivered, read), one column wide; pick the symbols with `/receipts <name>` (`circles`, `checks`, `dots`, `arrows`, `ticks`)
+> - Replies: select a message with Ctrl+W, press `r`, type and send (Esc cancels); quoted replies show the quoted line. Delete-for-everyone moved to `x`
+> - Fixes rows shifting and stray characters left by emoji with a variation selector (and Ctrl+L redraws the screen); command output no longer loses its blank line or indent
 > - Themes: `miasma` (default), `catppuccin`, `everforest`, `gruvbox`, `nord`, `rose-pine`, `tokyo-night` and `terminal` (follows your terminal's ANSI colours). Pick one with `/theme <name>` (saved) or `theme` under `[ui]`; `transparent = false` paints the theme's background; any `[colors]` key overrides the theme
 > - Message history is saved locally (`messages.db` in the config folder) instead of being lost on exit; opening a chat with few messages fetches older ones from the phone automatically; new device links request the full history (`history_sync_days`, default 365)
 > - Multi-line input box (Option+Enter or Ctrl+J for a new line, Up/Down move within it); Tab / Shift+Tab switch chats; Shift+Up/Down scroll history

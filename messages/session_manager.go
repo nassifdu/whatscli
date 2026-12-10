@@ -503,6 +503,12 @@ func (sm *SessionManager) execCommand(command Command) {
 		} else {
 			sm.printCommandUsage("send", "[chat-id[] [message text[]")
 		}
+	case "reply":
+		if checkParam(command.Params, 3) {
+			sm.sendReply(command.Params[0], command.Params[1], strings.Join(command.Params[2:], " "))
+		} else {
+			sm.printCommandUsage("reply", "[chat-id[] [message-id[] [text[]")
+		}
 	case "select":
 		if checkParam(command.Params, 1) {
 			sm.setCurrentReceiver(command.Params[0])
@@ -937,6 +943,63 @@ func (sm *SessionManager) sendText(wid, text string) {
 	sm.uiHandler.SetChats(sm.db.GetChatIds())
 }
 
+// sends text as a reply quoting quotedID
+func (sm *SessionManager) sendReply(chatID, quotedID, text string) {
+	client := sm.client
+	if client == nil || !client.IsConnected() {
+		sm.uiHandler.PrintError(errors.New("not connected to WhatsApp"))
+		return
+	}
+	receiver, err := types.ParseJID(chatID)
+	if err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
+		return
+	}
+	quoted, ok := sm.db.GetMessage(quotedID)
+	if !ok {
+		sm.uiHandler.PrintError(errors.New("the message you are replying to is not stored"))
+		return
+	}
+	participant := chatID
+	if quoted.FromMe {
+		if client.Store != nil && client.Store.ID != nil {
+			participant = client.Store.ID.ToNonAD().String()
+		}
+	} else if quoted.SenderId != "" {
+		if j, perr := types.ParseJID(quoted.SenderId); perr == nil {
+			participant = j.ToNonAD().String()
+		}
+	}
+	raw := &waProto.Message{ExtendedTextMessage: &waProto.ExtendedTextMessage{
+		Text: proto.String(text),
+		ContextInfo: &waProto.ContextInfo{
+			StanzaID:      proto.String(quotedID),
+			Participant:   proto.String(participant),
+			QuotedMessage: quoted.RawMessage,
+		},
+	}}
+	sm.lastSent = time.Now()
+	resp, err := client.SendMessage(context.Background(), receiver, raw)
+	if err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("failed to send reply: %v", err))
+		return
+	}
+	newMsg := sm.outgoingMessageFromSendResponse(resp, chatID, raw, MessageKindText, text, "", "")
+	newMsg.QuotedId, newMsg.QuotedSender, newMsg.QuotedText = quotedID, participant, quoted.Text
+	newMsg.QuotedName = "You"
+	if !quoted.FromMe {
+		newMsg.QuotedName = quoted.ContactShort
+		if newMsg.QuotedName == "" {
+			newMsg.QuotedName = quoted.ContactName
+		}
+	}
+	sm.db.AddMessage(newMsg, false)
+	if sm.receiver() == chatID {
+		sm.uiHandler.NewMessage(newMsg)
+	}
+	sm.uiHandler.SetChats(sm.db.GetChatIds())
+}
+
 func (sm *SessionManager) sendMedia(chatID, path string, kind MessageKind) error {
 	if sm.client == nil || !sm.client.IsConnected() {
 		return errors.New("not connected to WhatsApp")
@@ -1048,6 +1111,7 @@ func (sm *SessionManager) outgoingMessageFromSendResponse(resp whatsmeow.SendRes
 		MimeType:     mimeType,
 		FileName:     fileName,
 		RawMessage:   raw,
+		Status:       StatusSent,
 	}
 }
 
@@ -1098,6 +1162,8 @@ func (eh *eventHandler) Handle(evt interface{}) {
 		eh.handleLiveMessage(v)
 	case *events.HistorySync:
 		eh.handleHistorySync(v)
+	case *events.Receipt:
+		eh.handleReceipt(v)
 	case *events.Connected:
 		eh.sm.sendStatus(true)
 	case *events.Disconnected:
@@ -1139,6 +1205,36 @@ func (eh *eventHandler) handleLiveMessage(evt *events.Message) {
 		}
 	}
 	eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
+}
+
+// receipts move your messages to delivered / read; a "read-self" receipt
+// means you read the chat on another device, so its unread count is cleared
+func (eh *eventHandler) handleReceipt(evt *events.Receipt) {
+	var status MessageStatus
+	switch evt.Type {
+	case types.ReceiptTypeDelivered:
+		status = StatusDelivered
+	case types.ReceiptTypeRead:
+		status = StatusRead
+	case types.ReceiptTypePlayed:
+		status = StatusPlayed
+	case types.ReceiptTypeReadSelf, types.ReceiptTypePlayedSelf:
+		eh.sm.db.MarkChatRead(evt.Chat.String())
+		eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
+		return
+	default:
+		return
+	}
+	ids := make([]string, len(evt.MessageIDs))
+	for i, id := range evt.MessageIDs {
+		ids[i] = string(id)
+	}
+	current := eh.sm.receiver()
+	for _, chat := range eh.sm.db.SetMessageStatus(ids, status) {
+		if chat == current {
+			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(chat))
+		}
+	}
 }
 
 func (eh *eventHandler) handleHistorySync(evt *events.HistorySync) {
@@ -1193,6 +1289,9 @@ func (eh *eventHandler) handleHistorySync(evt *events.HistorySync) {
 			if !ok || action != "" {
 				continue
 			}
+			if st := MessageStatus(webMsg.GetStatus()); msg.FromMe && st >= StatusSent {
+				msg.Status = st
+			}
 			eh.sm.db.AddMessage(msg, false)
 		}
 		eh.sm.db.UpdateChatUnread(chatID, int(conv.GetUnreadCount()))
@@ -1224,6 +1323,75 @@ func (eh *eventHandler) normalizeEventMessage(evt *events.Message) (Message, str
 }
 
 func (eh *eventHandler) messageFromInfo(info types.MessageInfo, raw *waProto.Message) (Message, bool) {
+	msg, ok := eh.messageFromInfoBase(info, raw)
+	if !ok {
+		return msg, ok
+	}
+	if ctx := contextInfoOf(raw); ctx != nil && ctx.GetStanzaID() != "" {
+		msg.QuotedId = ctx.GetStanzaID()
+		msg.QuotedSender = ctx.GetParticipant()
+		msg.QuotedText = quotedText(ctx.GetQuotedMessage())
+		msg.QuotedName = eh.sm.displayName(ctx.GetParticipant())
+	}
+	return msg, true
+}
+
+// the ContextInfo (reply, forward info) of whichever message type this is
+func contextInfoOf(raw *waProto.Message) *waProto.ContextInfo {
+	switch {
+	case raw.GetExtendedTextMessage() != nil:
+		return raw.GetExtendedTextMessage().GetContextInfo()
+	case raw.GetImageMessage() != nil:
+		return raw.GetImageMessage().GetContextInfo()
+	case raw.GetVideoMessage() != nil:
+		return raw.GetVideoMessage().GetContextInfo()
+	case raw.GetAudioMessage() != nil:
+		return raw.GetAudioMessage().GetContextInfo()
+	case raw.GetDocumentMessage() != nil:
+		return raw.GetDocumentMessage().GetContextInfo()
+	}
+	return nil
+}
+
+// short text for a quoted message
+func quotedText(q *waProto.Message) string {
+	switch {
+	case q == nil:
+		return ""
+	case q.GetConversation() != "":
+		return q.GetConversation()
+	case q.GetExtendedTextMessage() != nil:
+		return q.GetExtendedTextMessage().GetText()
+	case q.GetImageMessage() != nil:
+		return mediaDisplayText(MessageKindImage, "", q.GetImageMessage().GetCaption())
+	case q.GetVideoMessage() != nil:
+		return mediaDisplayText(MessageKindVideo, "", q.GetVideoMessage().GetCaption())
+	case q.GetAudioMessage() != nil:
+		return mediaDisplayText(MessageKindAudio, "", "")
+	case q.GetDocumentMessage() != nil:
+		return mediaDisplayText(MessageKindDocument, q.GetDocumentMessage().GetFileName(), "")
+	}
+	return ""
+}
+
+// "You" for your own account, else the contact's short name
+func (sm *SessionManager) displayName(jidStr string) string {
+	if jidStr == "" {
+		return ""
+	}
+	jid, err := types.ParseJID(jidStr)
+	if err != nil {
+		return jidStr
+	}
+	if c := sm.client; c != nil && c.Store != nil {
+		if (c.Store.ID != nil && c.Store.ID.User == jid.User) || (!c.Store.LID.IsEmpty() && c.Store.LID.User == jid.User) {
+			return "You"
+		}
+	}
+	return sm.eventHandler.getContactShort(jid)
+}
+
+func (eh *eventHandler) messageFromInfoBase(info types.MessageInfo, raw *waProto.Message) (Message, bool) {
 	if raw == nil {
 		return Message{}, false
 	}

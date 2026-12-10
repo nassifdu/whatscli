@@ -67,6 +67,11 @@ func (md *MessageDatabase) OpenFile(path string) error {
 		db.Close()
 		return fmt.Errorf("creating message store: %v", err)
 	}
+	// columns added after the first release of the store; errors mean the
+	// column is already there
+	for _, col := range []string{"status INTEGER", "quoted_id TEXT", "quoted_sender TEXT", "quoted_name TEXT", "quoted_text TEXT"} {
+		db.Exec("ALTER TABLE messages ADD COLUMN " + col)
+	}
 	os.Chmod(path, 0600)
 	if err = md.loadFrom(db); err != nil {
 		db.Close()
@@ -101,7 +106,9 @@ func (md *MessageDatabase) loadFrom(db *sql.DB) error {
 	rows.Close()
 
 	rows, err = db.Query(`SELECT id, chat_id, sender_id, contact_id, contact_name, contact_short, ts,
-		from_me, forwarded, text, kind, mime, file_name, unread, raw FROM messages ORDER BY ts`)
+		from_me, forwarded, text, kind, mime, file_name, unread, raw, COALESCE(status, 0),
+		COALESCE(quoted_id, ''), COALESCE(quoted_sender, ''), COALESCE(quoted_name, ''),
+		COALESCE(quoted_text, '') FROM messages ORDER BY ts`)
 	if err != nil {
 		return err
 	}
@@ -114,7 +121,8 @@ func (md *MessageDatabase) loadFrom(db *sql.DB) error {
 		var kind string
 		var raw []byte
 		if err := rows.Scan(&m.Id, &m.ChatId, &m.SenderId, &m.ContactId, &m.ContactName, &m.ContactShort,
-			&m.Timestamp, &fromMe, &forwarded, &m.Text, &kind, &m.MimeType, &m.FileName, &unread, &raw); err != nil {
+			&m.Timestamp, &fromMe, &forwarded, &m.Text, &kind, &m.MimeType, &m.FileName, &unread, &raw,
+			&m.Status, &m.QuotedId, &m.QuotedSender, &m.QuotedName, &m.QuotedText); err != nil {
 			continue
 		}
 		m.FromMe, m.Forwarded, m.Unread = fromMe != 0, forwarded != 0, unread != 0
@@ -202,8 +210,9 @@ func (md *MessageDatabase) flush() {
 		return
 	}
 	msgStmt, err1 := tx.Prepare(`INSERT OR REPLACE INTO messages (id, chat_id, sender_id, contact_id,
-		contact_name, contact_short, ts, from_me, forwarded, text, kind, mime, file_name, unread, raw)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		contact_name, contact_short, ts, from_me, forwarded, text, kind, mime, file_name, unread, raw,
+		status, quoted_id, quoted_sender, quoted_name, quoted_text)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	chatStmt, err2 := tx.Prepare(`INSERT OR REPLACE INTO chats (id, is_group, name, unread, last_message)
 		VALUES (?, ?, ?, ?, ?)`)
 	if err1 != nil || err2 != nil {
@@ -218,7 +227,8 @@ func (md *MessageDatabase) flush() {
 		}
 		msgStmt.Exec(m.Id, m.ChatId, m.SenderId, m.ContactId, m.ContactName, m.ContactShort,
 			int64(m.Timestamp), b2i(m.FromMe), b2i(m.Forwarded), m.Text, string(m.Kind), m.MimeType,
-			m.FileName, b2i(m.Unread), raw)
+			m.FileName, b2i(m.Unread), raw, int(m.Status), m.QuotedId, m.QuotedSender, m.QuotedName,
+			m.QuotedText)
 	}
 	for _, c := range chats {
 		chatStmt.Exec(c.Id, b2i(c.IsGroup), c.Name, c.Unread, c.LastMessage)

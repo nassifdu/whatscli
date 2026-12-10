@@ -52,12 +52,15 @@ type Keymap struct {
 	MessageUrl      string
 	MessageInfo     string
 	MessageRevoke   string
+	MessageReply    string
+	Redraw          string
 }
 
 type Ui struct {
 	ChatSidebarWidth int
 	Mouse            bool
 	Theme            string
+	Receipts         string
 	Transparent      bool
 }
 
@@ -109,13 +112,16 @@ var Config = IniFile{
 		MessageInfo:     "i",
 		MessageOpen:     "o",
 		MessageUrl:      "u",
-		MessageRevoke:   "r",
+		MessageRevoke:   "x",
+		MessageReply:    "r",
+		Redraw:          "Ctrl+l",
 		MessageShow:     "s",
 	},
 	&Ui{
 		ChatSidebarWidth: 32,
 		Mouse:            false,
 		Theme:            "miasma",
+		Receipts:         "circles",
 		Transparent:      true,
 	},
 	// all empty: colours come from ui.theme; set any of these to override it
