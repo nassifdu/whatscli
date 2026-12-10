@@ -151,16 +151,11 @@ func main() {
 	})
 	textInput.SetDoneFunc(EnterCommand)
 	textInput.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		if event.Key() == tcell.KeyDown {
-			offset, _ := textView.GetScrollOffset()
-			offset += 1
-			textView.ScrollTo(offset, 0)
-			return nil
-		}
-		if event.Key() == tcell.KeyUp {
-			offset, _ := textView.GetScrollOffset()
-			offset -= 1
-			textView.ScrollTo(offset, 0)
+		// Up/Down move through the chat list without leaving the input
+		if event.Key() == tcell.KeyDown || event.Key() == tcell.KeyUp {
+			if handler := treeView.InputHandler(); handler != nil {
+				handler(event, func(p tview.Primitive) {})
+			}
 			return nil
 		}
 		if event.Key() == tcell.KeyPgDn {
@@ -480,7 +475,8 @@ func PrintHelp() {
 	fmt.Fprintln(textView, "[-::u]Keys:[-::-]")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "Global")
-	fmt.Fprintln(textView, "[::b] Up/Down[::-] = Scroll history/chats")
+	fmt.Fprintln(textView, "[::b] Up/Down[::-] = Select chat")
+	fmt.Fprintln(textView, "[::b] PgUp/PgDn[::-] = Scroll history")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.SwitchPanels, "[::-] = Switch input/chats")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusMessages, "[::-] = Focus message panel")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.CommandQuit, "[::-] = Exit app")
