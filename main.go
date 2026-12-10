@@ -191,8 +191,8 @@ func main() {
 		}
 		if key == tcell.KeyUp || key == tcell.KeyDown {
 			switch {
-			case mods&(tcell.ModCtrl|tcell.ModAlt) != 0:
-				// Ctrl/Option+Up/Down: move the cursor between input lines
+			case mods&tcell.ModAlt != 0:
+				// Option+Up/Down: move the cursor between input lines
 				return tcell.NewEventKey(key, 0, tcell.ModNone)
 			case mods&tcell.ModShift != 0:
 				// Shift+Up/Down: scroll the chat history
@@ -528,7 +528,7 @@ func PrintHelp() {
 	fmt.Fprintln(textView, "Global")
 	fmt.Fprintln(textView, "[::b] Up/Down[::-] = Select chat")
 	fmt.Fprintln(textView, "[::b] Enter[::-] = Send,[::b] Alt+Enter[::-] or[::b] Ctrl+J[::-] = New line")
-	fmt.Fprintln(textView, "[::b] Ctrl/Opt+Up/Down[::-] = Move between input lines")
+	fmt.Fprintln(textView, "[::b] Option+Up/Down[::-] = Move between input lines")
 	fmt.Fprintln(textView, "[::b] Shift+Up/Down, PgUp/PgDn[::-] = Scroll history")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.SwitchPanels, "[::-] = Switch input/chats")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusMessages, "[::-] = Focus message panel")
