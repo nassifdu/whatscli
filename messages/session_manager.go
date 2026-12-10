@@ -23,6 +23,7 @@ import (
 	"github.com/rivo/tview"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -51,12 +52,24 @@ type SessionManager struct {
 	lastSent        time.Time
 	started         bool
 	eventHandler    *eventHandler
+
+	storeErr         error
+	historyLock      sync.Mutex
+	historyRequested map[string]bool
+}
+
+// Close saves pending messages to disk; call it before exiting.
+func (sm *SessionManager) Close() {
+	sm.db.Close()
 }
 
 // Init initializes the SessionManager.
 func (sm *SessionManager) Init(handler UiMessageHandler) {
 	sm.db = &MessageDatabase{}
 	sm.db.Init()
+	// the UI is not up yet: keep the error and show it once the manager runs
+	sm.storeErr = sm.db.OpenFile(config.GetMessagesFilePath())
+	sm.historyRequested = make(map[string]bool)
 	sm.uiHandler = handler
 	sm.BatteryChannel = make(chan BatteryMsg, 10)
 	sm.StatusChannel = make(chan StatusMsg, 10)
@@ -78,6 +91,11 @@ func (sm *SessionManager) StartManager() error {
 }
 
 func (sm *SessionManager) runManager() error {
+	if sm.storeErr != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("message history will not be saved: %v", sm.storeErr))
+	}
+	// show the stored chats right away, before connecting
+	sm.uiHandler.SetChats(sm.db.GetChatIds())
 	client, err := sm.getConnection()
 	if err != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("failed to create WhatsApp connection: %v", err))
@@ -170,7 +188,55 @@ func (sm *SessionManager) SelectChat(id string) {
 		if !stale {
 			sm.uiHandler.NewScreen(msgs)
 		}
+		// few messages known: fetch older ones from the phone, once per
+		// chat and session (the result arrives as a history sync event)
+		if id != "" && len(msgs) > 0 && len(msgs) < config.Config.General.BacklogMsgQuantity {
+			sm.historyLock.Lock()
+			done := sm.historyRequested[id]
+			sm.historyRequested[id] = true
+			sm.historyLock.Unlock()
+			if !done {
+				sm.requestHistory(id)
+			}
+		}
 	}()
+}
+
+// asks the phone for messages older than the oldest one stored for chatID;
+// the answer comes in asynchronously as an ON_DEMAND history sync
+func (sm *SessionManager) requestHistory(chatID string) error {
+	client := sm.client
+	if client == nil || !client.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return fmt.Errorf("invalid JID: %v", err)
+	}
+	oldest, ok := sm.db.GetOldestMessage(chatID)
+	if !ok {
+		return errors.New("no message in this chat yet to request history from")
+	}
+	senderJID := types.EmptyJID
+	if oldest.SenderId != "" {
+		if parsed, perr := types.ParseJID(oldest.SenderId); perr == nil {
+			senderJID = parsed
+		}
+	}
+	req := client.BuildHistorySyncRequest(&types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     jid,
+			Sender:   senderJID,
+			IsFromMe: oldest.FromMe,
+			IsGroup:  strings.Contains(chatID, GROUPSUFFIX),
+		},
+		ID:        types.MessageID(oldest.Id),
+		Timestamp: time.Unix(int64(oldest.Timestamp), 0),
+	}, config.Config.General.BacklogMsgQuantity)
+	if _, err = client.SendPeerMessage(context.Background(), req); err != nil {
+		return fmt.Errorf("failed to request message history: %v", err)
+	}
+	return nil
 }
 
 // logs a panic instead of taking down the whole app
@@ -197,6 +263,12 @@ func (sm *SessionManager) getConnection() (*whatsmeow.Client, error) {
 		deviceStore, err := container.GetFirstDevice(context.Background())
 		if err != nil {
 			return nil, fmt.Errorf("failed to get device: %v", err)
+		}
+		// only used when linking a new device: ask the phone for the full
+		// history (like WhatsApp Desktop) instead of the last few messages
+		store.DeviceProps.RequireFullSync = proto.Bool(true)
+		if days := config.Config.General.HistorySyncDays; days > 0 && store.DeviceProps.HistorySyncConfig != nil {
+			store.DeviceProps.HistorySyncConfig.FullSyncDaysLimit = proto.Uint32(uint32(days))
 		}
 		client := whatsmeow.NewClient(deviceStore, waLog.Noop)
 		client.AddEventHandler(sm.eventHandler.Handle)
@@ -498,40 +570,11 @@ func (sm *SessionManager) loadBacklog() {
 		return
 	}
 
-	jid, err := types.ParseJID(sm.receiver())
-	if err != nil {
-		sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
-		return
-	}
-
 	existingMessages := sm.db.GetMessages(sm.receiver())
 	sm.uiHandler.PrintText("Retrieving message history...")
 
-	oldest, ok := sm.db.GetOldestMessage(sm.receiver())
-	if !ok {
-		sm.uiHandler.PrintText("No local message anchor found yet. Open the chat after WhatsApp sync delivers some history, then try /backlog again.")
-		sm.uiHandler.NewScreen(existingMessages)
-		return
-	}
-
-	senderJID := types.EmptyJID
-	if oldest.SenderId != "" {
-		if parsedSender, parseErr := types.ParseJID(oldest.SenderId); parseErr == nil {
-			senderJID = parsedSender
-		}
-	}
-	req := sm.client.BuildHistorySyncRequest(&types.MessageInfo{
-		MessageSource: types.MessageSource{
-			Chat:     jid,
-			Sender:   senderJID,
-			IsFromMe: oldest.FromMe,
-			IsGroup:  strings.Contains(sm.receiver(), GROUPSUFFIX),
-		},
-		ID:        types.MessageID(oldest.Id),
-		Timestamp: time.Unix(int64(oldest.Timestamp), 0),
-	}, config.Config.General.BacklogMsgQuantity)
-	if _, err = sm.client.SendPeerMessage(context.Background(), req); err != nil {
-		sm.uiHandler.PrintError(fmt.Errorf("failed to request message history: %v", err))
+	if err := sm.requestHistory(sm.receiver()); err != nil {
+		sm.uiHandler.PrintError(err)
 		sm.uiHandler.NewScreen(existingMessages)
 		return
 	}
@@ -1022,8 +1065,34 @@ type eventHandler struct {
 	sm *SessionManager
 }
 
+// debugLog appends a line to $WHATSCLI_DEBUG (if set)
+func debugLog(format string, args ...interface{}) {
+	path := os.Getenv("WHATSCLI_DEBUG")
+	if path == "" {
+		return
+	}
+	if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); err == nil {
+		fmt.Fprintf(f, time.Now().Format("15:04:05.000")+" "+format+"\n", args...)
+		f.Close()
+	}
+}
+
 func (eh *eventHandler) Handle(evt interface{}) {
 	defer recoverPanic(eh.sm, "event handler")
+	if hs, ok := evt.(*events.HistorySync); ok && hs.Data != nil {
+		total := 0
+		per := []int{}
+		for _, c := range hs.Data.GetConversations() {
+			total += len(c.GetMessages())
+			per = append(per, len(c.GetMessages()))
+		}
+		if len(per) > 15 {
+			per = per[:15]
+		}
+		debugLog("HistorySync type=%v chunk=%d progress=%d convs=%d msgs=%d perConv=%v", hs.Data.GetSyncType(), hs.Data.GetChunkOrder(), hs.Data.GetProgress(), len(hs.Data.GetConversations()), total, per)
+	} else {
+		debugLog("event %T", evt)
+	}
 	switch v := evt.(type) {
 	case *events.Message:
 		eh.handleLiveMessage(v)

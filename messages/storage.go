@@ -18,6 +18,8 @@ type MessageDatabase struct {
 	contactLock sync.RWMutex
 	chatLock    sync.RWMutex
 	messageLock sync.RWMutex
+
+	persist *persister
 }
 
 // Init initializes the message database.
@@ -53,6 +55,7 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 		existing.Unread = existing.Unread || markUnread
 		md.messagesById[msg.Id] = existing
 		md.replaceMessageLocked(existing)
+		md.markMsgDirty(msg.Id)
 		md.updateChatFromMessageLocked(existing, markUnread)
 		return false
 	}
@@ -60,6 +63,7 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 	msg.Unread = markUnread
 	md.messagesById[msg.Id] = msg
 	md.messages[msg.ChatId] = append(md.messages[msg.ChatId], msg)
+	md.markMsgDirty(msg.Id)
 	md.updateChatFromMessageLocked(msg, markUnread)
 	return true
 }
@@ -97,6 +101,7 @@ func (md *MessageDatabase) updateChatFromMessageLocked(msg Message, markUnread b
 		chat.Unread++
 	}
 	md.chats[msg.ChatId] = chat
+	md.markChatDirty(msg.ChatId)
 
 	if msg.ContactId != "" {
 		md.contactLock.Lock()
@@ -129,6 +134,7 @@ func (md *MessageDatabase) AddChat(chat Chat) {
 		}
 	}
 	md.chats[chat.Id] = chat
+	md.markChatDirty(chat.Id)
 }
 
 // UpdateChatUnread syncs unread counts from external sources such as history sync.
@@ -145,6 +151,9 @@ func (md *MessageDatabase) UpdateChatUnread(chatID string, unread int) {
 	msgs := md.messages[chatID]
 	for idx, msg := range msgs {
 		_, ok := unreadSet[msg.Id]
+		if msg.Unread != ok {
+			md.markMsgDirty(msg.Id)
+		}
 		msg.Unread = ok
 		msgs[idx] = msg
 		if stored, found := md.messagesById[msg.Id]; found {
@@ -158,6 +167,7 @@ func (md *MessageDatabase) UpdateChatUnread(chatID string, unread int) {
 	if chat, ok := md.chats[chatID]; ok {
 		chat.Unread = len(ids)
 		md.chats[chatID] = chat
+		md.markChatDirty(chatID)
 	}
 	md.chatLock.Unlock()
 }
@@ -191,6 +201,7 @@ func (md *MessageDatabase) MarkChatRead(chatID string) []Message {
 			stored := md.messagesById[msg.Id]
 			stored.Unread = false
 			md.messagesById[msg.Id] = stored
+			md.markMsgDirty(msg.Id)
 		}
 	}
 	md.messages[chatID] = msgs
@@ -199,6 +210,7 @@ func (md *MessageDatabase) MarkChatRead(chatID string) []Message {
 	if chat, ok := md.chats[chatID]; ok {
 		chat.Unread = 0
 		md.chats[chatID] = chat
+		md.markChatDirty(chatID)
 	}
 	md.chatLock.Unlock()
 
@@ -219,6 +231,7 @@ func (md *MessageDatabase) MarkMessageRevoked(messageID string) bool {
 	msg.Kind = MessageKindUnknown
 	md.messagesById[messageID] = msg
 	md.replaceMessageLocked(msg)
+	md.markMsgDirty(messageID)
 	return true
 }
 

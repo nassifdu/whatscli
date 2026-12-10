@@ -1,0 +1,259 @@
+package messages
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"sync"
+	"time"
+
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"google.golang.org/protobuf/proto"
+)
+
+// Messages and chats are kept in memory for speed and mirrored to a local
+// SQLite file so history survives restarts (WhatsApp only sends the full
+// history once, when the device is linked).
+//
+// Writes are not done inline: mutations only mark ids as dirty and a
+// background flusher writes them in one transaction per second, which keeps
+// big history syncs fast.
+
+const persistSchema = `
+CREATE TABLE IF NOT EXISTS messages (
+	id            TEXT PRIMARY KEY,
+	chat_id       TEXT NOT NULL,
+	sender_id     TEXT,
+	contact_id    TEXT,
+	contact_name  TEXT,
+	contact_short TEXT,
+	ts            INTEGER,
+	from_me       INTEGER,
+	forwarded     INTEGER,
+	text          TEXT,
+	kind          TEXT,
+	mime          TEXT,
+	file_name     TEXT,
+	unread        INTEGER,
+	raw           BLOB
+);
+CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat_id, ts);
+CREATE TABLE IF NOT EXISTS chats (
+	id           TEXT PRIMARY KEY,
+	is_group     INTEGER,
+	name         TEXT,
+	unread       INTEGER,
+	last_message INTEGER
+);`
+
+type persister struct {
+	db         *sql.DB
+	lock       sync.Mutex
+	dirtyMsgs  map[string]struct{}
+	dirtyChats map[string]struct{}
+	stop       chan struct{}
+	done       chan struct{}
+}
+
+// OpenFile loads stored messages and chats from path and starts writing
+// changes back to it. Without it the database is memory-only.
+func (md *MessageDatabase) OpenFile(path string) error {
+	db, err := sql.Open("sqlite3", "file:"+path+"?_journal_mode=WAL&_busy_timeout=10000&_synchronous=NORMAL")
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(persistSchema); err != nil {
+		db.Close()
+		return fmt.Errorf("creating message store: %v", err)
+	}
+	os.Chmod(path, 0600)
+	if err = md.loadFrom(db); err != nil {
+		db.Close()
+		return fmt.Errorf("loading message store: %v", err)
+	}
+	md.persist = &persister{
+		db:         db,
+		dirtyMsgs:  make(map[string]struct{}),
+		dirtyChats: make(map[string]struct{}),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+	}
+	go md.flushLoop()
+	return nil
+}
+
+func (md *MessageDatabase) loadFrom(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id, is_group, name, unread, last_message FROM chats`)
+	if err != nil {
+		return err
+	}
+	md.chatLock.Lock()
+	for rows.Next() {
+		var c Chat
+		var isGroup int
+		if err := rows.Scan(&c.Id, &isGroup, &c.Name, &c.Unread, &c.LastMessage); err == nil {
+			c.IsGroup = isGroup != 0
+			md.chats[c.Id] = c
+		}
+	}
+	md.chatLock.Unlock()
+	rows.Close()
+
+	rows, err = db.Query(`SELECT id, chat_id, sender_id, contact_id, contact_name, contact_short, ts,
+		from_me, forwarded, text, kind, mime, file_name, unread, raw FROM messages ORDER BY ts`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	md.messageLock.Lock()
+	defer md.messageLock.Unlock()
+	for rows.Next() {
+		var m Message
+		var fromMe, forwarded, unread int
+		var kind string
+		var raw []byte
+		if err := rows.Scan(&m.Id, &m.ChatId, &m.SenderId, &m.ContactId, &m.ContactName, &m.ContactShort,
+			&m.Timestamp, &fromMe, &forwarded, &m.Text, &kind, &m.MimeType, &m.FileName, &unread, &raw); err != nil {
+			continue
+		}
+		m.FromMe, m.Forwarded, m.Unread = fromMe != 0, forwarded != 0, unread != 0
+		m.Kind = MessageKind(kind)
+		if len(raw) > 0 {
+			pm := &waProto.Message{}
+			if proto.Unmarshal(raw, pm) == nil {
+				m.RawMessage = pm
+			}
+		}
+		if _, dup := md.messagesById[m.Id]; dup {
+			continue
+		}
+		md.messagesById[m.Id] = m
+		md.messages[m.ChatId] = append(md.messages[m.ChatId], m)
+	}
+	return rows.Err()
+}
+
+func (md *MessageDatabase) markMsgDirty(id string) {
+	if p := md.persist; p != nil {
+		p.lock.Lock()
+		p.dirtyMsgs[id] = struct{}{}
+		p.lock.Unlock()
+	}
+}
+
+func (md *MessageDatabase) markChatDirty(id string) {
+	if p := md.persist; p != nil {
+		p.lock.Lock()
+		p.dirtyChats[id] = struct{}{}
+		p.lock.Unlock()
+	}
+}
+
+func (md *MessageDatabase) flushLoop() {
+	p := md.persist
+	defer close(p.done)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			md.flush()
+		case <-p.stop:
+			md.flush()
+			return
+		}
+	}
+}
+
+// flush writes every dirty message and chat in a single transaction
+func (md *MessageDatabase) flush() {
+	p := md.persist
+	p.lock.Lock()
+	msgIds, chatIds := p.dirtyMsgs, p.dirtyChats
+	if len(msgIds) == 0 && len(chatIds) == 0 {
+		p.lock.Unlock()
+		return
+	}
+	p.dirtyMsgs = make(map[string]struct{})
+	p.dirtyChats = make(map[string]struct{})
+	p.lock.Unlock()
+
+	msgs := make([]Message, 0, len(msgIds))
+	md.messageLock.RLock()
+	for id := range msgIds {
+		if m, ok := md.messagesById[id]; ok {
+			msgs = append(msgs, m)
+		}
+	}
+	md.messageLock.RUnlock()
+	chats := make([]Chat, 0, len(chatIds))
+	md.chatLock.RLock()
+	for id := range chatIds {
+		if c, ok := md.chats[id]; ok {
+			chats = append(chats, c)
+		}
+	}
+	md.chatLock.RUnlock()
+
+	tx, err := p.db.Begin()
+	if err != nil {
+		md.requeue(msgIds, chatIds)
+		return
+	}
+	msgStmt, err1 := tx.Prepare(`INSERT OR REPLACE INTO messages (id, chat_id, sender_id, contact_id,
+		contact_name, contact_short, ts, from_me, forwarded, text, kind, mime, file_name, unread, raw)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	chatStmt, err2 := tx.Prepare(`INSERT OR REPLACE INTO chats (id, is_group, name, unread, last_message)
+		VALUES (?, ?, ?, ?, ?)`)
+	if err1 != nil || err2 != nil {
+		tx.Rollback()
+		md.requeue(msgIds, chatIds)
+		return
+	}
+	for _, m := range msgs {
+		var raw []byte
+		if m.RawMessage != nil {
+			raw, _ = proto.Marshal(m.RawMessage)
+		}
+		msgStmt.Exec(m.Id, m.ChatId, m.SenderId, m.ContactId, m.ContactName, m.ContactShort,
+			int64(m.Timestamp), b2i(m.FromMe), b2i(m.Forwarded), m.Text, string(m.Kind), m.MimeType,
+			m.FileName, b2i(m.Unread), raw)
+	}
+	for _, c := range chats {
+		chatStmt.Exec(c.Id, b2i(c.IsGroup), c.Name, c.Unread, c.LastMessage)
+	}
+	if err := tx.Commit(); err != nil {
+		md.requeue(msgIds, chatIds)
+	}
+}
+
+func (md *MessageDatabase) requeue(msgIds, chatIds map[string]struct{}) {
+	p := md.persist
+	p.lock.Lock()
+	for id := range msgIds {
+		p.dirtyMsgs[id] = struct{}{}
+	}
+	for id := range chatIds {
+		p.dirtyChats[id] = struct{}{}
+	}
+	p.lock.Unlock()
+}
+
+// Close writes pending changes and closes the file.
+func (md *MessageDatabase) Close() {
+	p := md.persist
+	if p == nil {
+		return
+	}
+	close(p.stop)
+	<-p.done
+	p.db.Close()
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

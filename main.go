@@ -267,6 +267,7 @@ func main() {
 	}
 	LoadShortcuts()
 	app.Run()
+	sessionManager.Close()
 }
 
 // creates the TreeView for chats

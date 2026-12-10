@@ -28,6 +28,7 @@ type General struct {
 	UseTerminalBell     bool
 	NotificationTimeout int64
 	BacklogMsgQuantity  int
+	HistorySyncDays     int
 	MaxDisplayMessages  int
 }
 
@@ -84,7 +85,8 @@ var Config = IniFile{
 		EnableNotifications: false,
 		UseTerminalBell:     false,
 		NotificationTimeout: 60,
-		BacklogMsgQuantity:  10,
+		BacklogMsgQuantity:  50,
+		HistorySyncDays:     365,
 		MaxDisplayMessages:  500,
 	},
 	&Keymap{
@@ -180,6 +182,14 @@ func GetCrashLogPath() string {
 		return p
 	}
 	return GetHomeDir() + ".whatscli.crash.log"
+}
+
+// path of the local message history
+func GetMessagesFilePath() string {
+	if p, err := xdg.ConfigFile("whatscli/messages.db"); err == nil {
+		return p
+	}
+	return GetHomeDir() + ".whatscli.messages.db"
 }
 
 func GetSessionFilePath() string {

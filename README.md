@@ -4,6 +4,7 @@
 >
 > - Rebuilt against the latest `whatsmeow`, which fixes the `err-client-outdated` login error
 > - [Miasma](https://github.com/xero/miasma.nvim) colour theme by default; colours accept `#rrggbb` hex values
+> - Message history is saved locally (`messages.db` in the config folder) instead of being lost on exit; opening a chat with few messages fetches older ones from the phone automatically; new device links request the full history (`history_sync_days`, default 365)
 > - Multi-line input box (Option+Enter or Ctrl+J for a new line, Up/Down move within it); Tab / Shift+Tab switch chats; Shift+Up/Down scroll history
 > - Mouse capture is off by default so the terminal can select and copy text (`/mouse` or `mouse = true` under `[ui]` to toggle)
 > - Much faster loading: cached contact lookups, batched redraws and chat-list rebuilds, SQLite WAL
