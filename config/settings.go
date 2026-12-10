@@ -28,6 +28,7 @@ type General struct {
 	UseTerminalBell     bool
 	NotificationTimeout int64
 	BacklogMsgQuantity  int
+	MaxDisplayMessages  int
 }
 
 type Keymap struct {
@@ -52,6 +53,7 @@ type Keymap struct {
 
 type Ui struct {
 	ChatSidebarWidth int
+	Mouse            bool
 }
 
 type Colors struct {
@@ -81,6 +83,7 @@ var Config = IniFile{
 		UseTerminalBell:     false,
 		NotificationTimeout: 60,
 		BacklogMsgQuantity:  10,
+		MaxDisplayMessages:  500,
 	},
 	&Keymap{
 		SwitchPanels:    "Tab",
@@ -103,22 +106,24 @@ var Config = IniFile{
 	},
 	&Ui{
 		ChatSidebarWidth: 30,
+		Mouse:            false,
 	},
 	&Colors{
-		Background:      "black",
-		Text:            "white",
-		ForwardedText:   "purple",
-		ListHeader:      "yellow",
-		ListContact:     "green",
-		ListGroup:       "blue",
-		ChatContact:     "green",
-		ChatMe:          "blue",
-		Borders:         "white",
-		InputBackground: "blue",
-		InputText:       "white",
-		UnreadCount:     "yellow",
-		Positive:        "green",
-		Negative:        "red",
+		// Miasma (xero/miasma.nvim)
+		Background:      "#222222",
+		Text:            "#c2c2b0",
+		ForwardedText:   "#bb7744",
+		ListHeader:      "#d7c483",
+		ListContact:     "#5f875f",
+		ListGroup:       "#c9a554",
+		ChatContact:     "#78824b",
+		ChatMe:          "#c9a554",
+		Borders:         "#685742",
+		InputBackground: "#333333",
+		InputText:       "#c2c2b0",
+		UnreadCount:     "#bb7744",
+		Positive:        "#5f875f",
+		Negative:        "#b36d43",
 	},
 }
 
@@ -165,6 +170,14 @@ func GetConfigFilePath() string {
 	return configFilePath
 }
 
+// path of the crash log (panics are appended here)
+func GetCrashLogPath() string {
+	if p, err := xdg.ConfigFile("whatscli/crash.log"); err == nil {
+		return p
+	}
+	return GetHomeDir() + ".whatscli.crash.log"
+}
+
 func GetSessionFilePath() string {
 	if sessionFilePath, err := xdg.ConfigFile("whatscli/session"); err == nil {
 		return sessionFilePath
@@ -174,8 +187,11 @@ func GetSessionFilePath() string {
 
 // gets the OS home dir with a path separator at the end
 func GetHomeDir() string {
-	usr, err := user.Current()
-	if err != nil {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home + string(os.PathSeparator)
 	}
-	return usr.HomeDir + string(os.PathSeparator)
+	if usr, err := user.Current(); err == nil {
+		return usr.HomeDir + string(os.PathSeparator)
+	}
+	return string(os.PathSeparator)
 }

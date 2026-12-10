@@ -10,7 +10,9 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
@@ -34,6 +36,8 @@ var urlPattern = regexp.MustCompile(`https?://[^\s]+`)
 type SessionManager struct {
 	db              *MessageDatabase
 	currentReceiver string
+	receiverLock    sync.RWMutex
+	selectGen       uint64
 	uiHandler       UiMessageHandler
 	client          *whatsmeow.Client
 	container       *sqlstore.Container
@@ -90,7 +94,10 @@ func (sm *SessionManager) runManager() error {
 	for sm.started {
 		select {
 		case command := <-sm.CommandChannel:
-			sm.execCommand(command)
+			func() {
+				defer recoverPanic(sm, "command "+command.Name)
+				sm.execCommand(command)
+			}()
 		case batteryMsg := <-sm.BatteryChannel:
 			sm.statusInfo.BatteryLoading = batteryMsg.loading
 			sm.statusInfo.BatteryPowersave = batteryMsg.powersave
@@ -125,14 +132,65 @@ func (sm *SessionManager) runManager() error {
 }
 
 func (sm *SessionManager) setCurrentReceiver(id string) {
+	sm.receiverLock.Lock()
 	sm.currentReceiver = id
+	sm.receiverLock.Unlock()
 	sm.uiHandler.NewScreen(sm.getMessages(id))
+}
+
+// queues a status refresh; never blocks (the manager goroutine itself sends
+// these while it is also the one draining the channel)
+func (sm *SessionManager) sendStatus(connected bool) {
+	select {
+	case sm.StatusChannel <- StatusMsg{connected, nil}:
+	default:
+	}
+}
+
+func (sm *SessionManager) receiver() string {
+	sm.receiverLock.RLock()
+	defer sm.receiverLock.RUnlock()
+	return sm.currentReceiver
+}
+
+// SelectChat switches the displayed chat. It never blocks the caller (the UI
+// thread) and when called in quick succession only the last chat is rendered.
+func (sm *SessionManager) SelectChat(id string) {
+	sm.receiverLock.Lock()
+	sm.currentReceiver = id
+	sm.selectGen++
+	gen := sm.selectGen
+	sm.receiverLock.Unlock()
+	go func() {
+		defer recoverPanic(sm, "select")
+		msgs := sm.getMessages(id)
+		sm.receiverLock.RLock()
+		stale := gen != sm.selectGen
+		sm.receiverLock.RUnlock()
+		if !stale {
+			sm.uiHandler.NewScreen(msgs)
+		}
+	}()
+}
+
+// logs a panic instead of taking down the whole app
+func recoverPanic(sm *SessionManager, where string) {
+	if rec := recover(); rec != nil {
+		msg := fmt.Sprintf("%s panic in %s: %v\n%s\n", time.Now().Format(time.RFC3339), where, rec, debug.Stack())
+		if f, err := os.OpenFile(config.GetCrashLogPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); err == nil {
+			f.WriteString(msg)
+			f.Close()
+		}
+		if sm != nil && sm.uiHandler != nil {
+			sm.uiHandler.PrintText(fmt.Sprintf("internal error in %s: %v (see %s)", where, rec, config.GetCrashLogPath()))
+		}
+	}
 }
 
 func (sm *SessionManager) getConnection() (*whatsmeow.Client, error) {
 	if sm.client == nil {
 		dbPath := config.GetSessionFilePath() + ".db"
-		container, err := sqlstore.New(context.Background(), "sqlite3", "file:"+dbPath+"?_foreign_keys=on", waLog.Noop)
+		container, err := sqlstore.New(context.Background(), "sqlite3", "file:"+dbPath+"?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=10000&_synchronous=NORMAL", waLog.Noop)
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to database: %v", err)
 		}
@@ -149,6 +207,9 @@ func (sm *SessionManager) getConnection() (*whatsmeow.Client, error) {
 }
 
 func (sm *SessionManager) login() error {
+	if old := sm.client; old != nil && old.IsConnected() {
+		old.Disconnect()
+	}
 	sm.client = nil
 	client, err := sm.getConnection()
 	if err != nil {
@@ -161,7 +222,7 @@ func (sm *SessionManager) loginWithConnection(client *whatsmeow.Client) error {
 	sm.uiHandler.PrintText("connecting..")
 	if client.IsConnected() {
 		client.Disconnect()
-		sm.StatusChannel <- StatusMsg{false, nil}
+		sm.sendStatus(false)
 		time.Sleep(500 * time.Millisecond)
 	}
 
@@ -186,7 +247,7 @@ func (sm *SessionManager) loginWithConnection(client *whatsmeow.Client) error {
 	}
 
 	sm.uiHandler.PrintText("Session restored successfully")
-	sm.StatusChannel <- StatusMsg{true, nil}
+	sm.sendStatus(true)
 	go sm.loadRecentChats()
 	return nil
 }
@@ -209,7 +270,7 @@ func (sm *SessionManager) loginWithQRCode(client *whatsmeow.Client) error {
 			terminal.Get(evt.Code).Print()
 		case "success":
 			sm.uiHandler.PrintText("Successfully logged in!")
-			sm.StatusChannel <- StatusMsg{true, nil}
+			sm.sendStatus(true)
 			go sm.loadRecentChats()
 			return nil
 		default:
@@ -225,12 +286,11 @@ func (sm *SessionManager) loadRecentChats() {
 		return
 	}
 
-	sm.loadContacts()
+	contacts := sm.loadContacts()
 	addedChats := 0
 
-	if sm.client.Store != nil && sm.client.Store.Contacts != nil {
-		contacts, err := sm.client.Store.Contacts.GetAllContacts(context.Background())
-		if err == nil {
+	{
+		{
 			for jid, contact := range contacts {
 				if jid.Server != types.DefaultUserServer {
 					continue
@@ -270,15 +330,15 @@ func (sm *SessionManager) loadRecentChats() {
 	}
 }
 
-func (sm *SessionManager) loadContacts() {
+func (sm *SessionManager) loadContacts() map[types.JID]types.ContactInfo {
 	if sm.client == nil || sm.client.Store == nil || sm.client.Store.Contacts == nil {
-		return
+		return nil
 	}
 
 	contacts, err := sm.client.Store.Contacts.GetAllContacts(context.Background())
 	if err != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("failed to load contacts: %v", err))
-		return
+		return nil
 	}
 
 	contactCount := 0
@@ -300,15 +360,10 @@ func (sm *SessionManager) loadContacts() {
 	if contactCount > 0 {
 		sm.uiHandler.PrintText(fmt.Sprintf("Loaded %d contacts", contactCount))
 	}
+	return contacts
 }
 
 func (sm *SessionManager) getChatName(jid types.JID) string {
-	if jid.Server == types.GroupServer {
-		groupInfo, err := sm.client.GetGroupInfo(context.Background(), jid)
-		if err == nil && groupInfo.Name != "" {
-			return groupInfo.Name
-		}
-	}
 	if sm.client != nil && sm.client.Store != nil && sm.client.Store.Contacts != nil {
 		contact, err := sm.client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.Found {
@@ -326,14 +381,14 @@ func (sm *SessionManager) getChatName(jid types.JID) string {
 func (sm *SessionManager) disconnect() error {
 	if sm.client != nil && sm.client.IsConnected() {
 		sm.client.Disconnect()
-		sm.StatusChannel <- StatusMsg{false, nil}
+		sm.sendStatus(false)
 	}
 	return nil
 }
 
 func (sm *SessionManager) logout() error {
 	if sm.client == nil {
-		sm.StatusChannel <- StatusMsg{false, nil}
+		sm.sendStatus(false)
 		sm.uiHandler.PrintText("Already logged out")
 		return nil
 	}
@@ -345,7 +400,7 @@ func (sm *SessionManager) logout() error {
 	}
 	sm.client = nil
 	sm.container = nil
-	sm.StatusChannel <- StatusMsg{false, nil}
+	sm.sendStatus(false)
 	sm.uiHandler.PrintText("Successfully logged out")
 	return nil
 }
@@ -434,7 +489,7 @@ func (sm *SessionManager) execCommand(command Command) {
 }
 
 func (sm *SessionManager) loadBacklog() {
-	if sm.currentReceiver == "" {
+	if sm.receiver() == "" {
 		sm.printCommandUsage("backlog", "-> only works in a chat")
 		return
 	}
@@ -443,16 +498,16 @@ func (sm *SessionManager) loadBacklog() {
 		return
 	}
 
-	jid, err := types.ParseJID(sm.currentReceiver)
+	jid, err := types.ParseJID(sm.receiver())
 	if err != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
 		return
 	}
 
-	existingMessages := sm.db.GetMessages(sm.currentReceiver)
+	existingMessages := sm.db.GetMessages(sm.receiver())
 	sm.uiHandler.PrintText("Retrieving message history...")
 
-	oldest, ok := sm.db.GetOldestMessage(sm.currentReceiver)
+	oldest, ok := sm.db.GetOldestMessage(sm.receiver())
 	if !ok {
 		sm.uiHandler.PrintText("No local message anchor found yet. Open the chat after WhatsApp sync delivers some history, then try /backlog again.")
 		sm.uiHandler.NewScreen(existingMessages)
@@ -470,7 +525,7 @@ func (sm *SessionManager) loadBacklog() {
 			Chat:     jid,
 			Sender:   senderJID,
 			IsFromMe: oldest.FromMe,
-			IsGroup:  strings.Contains(sm.currentReceiver, GROUPSUFFIX),
+			IsGroup:  strings.Contains(sm.receiver(), GROUPSUFFIX),
 		},
 		ID:        types.MessageID(oldest.Id),
 		Timestamp: time.Unix(int64(oldest.Timestamp), 0),
@@ -482,15 +537,15 @@ func (sm *SessionManager) loadBacklog() {
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
-	for len(sm.db.GetMessages(sm.currentReceiver)) == len(existingMessages) && time.Now().Before(deadline) {
+	for len(sm.db.GetMessages(sm.receiver())) == len(existingMessages) && time.Now().Before(deadline) {
 		time.Sleep(250 * time.Millisecond)
 	}
 
-	if len(sm.db.GetMessages(sm.currentReceiver)) == len(existingMessages) {
+	if len(sm.db.GetMessages(sm.receiver())) == len(existingMessages) {
 		sm.uiHandler.PrintText("Requested older messages from WhatsApp. Waiting for sync response.")
 	}
 
-	updated := sm.db.GetMessages(sm.currentReceiver)
+	updated := sm.db.GetMessages(sm.receiver())
 	if len(updated) > len(existingMessages) {
 		sm.uiHandler.PrintText(fmt.Sprintf("Loaded %d additional messages", len(updated)-len(existingMessages)))
 	} else {
@@ -517,12 +572,12 @@ func (sm *SessionManager) resetSession() {
 	if err := os.Remove(dbPath); err != nil && !os.IsNotExist(err) {
 		sm.uiHandler.PrintText("Warning: Couldn't remove database file: " + err.Error())
 	}
-	sm.StatusChannel <- StatusMsg{false, nil}
+	sm.sendStatus(false)
 	sm.uiHandler.PrintText("Session reset. Use /connect to reconnect with a new QR code.")
 }
 
 func (sm *SessionManager) markCurrentChatRead() {
-	if sm.currentReceiver == "" {
+	if sm.receiver() == "" {
 		sm.printCommandUsage("read", "-> only works in a chat")
 		return
 	}
@@ -531,13 +586,13 @@ func (sm *SessionManager) markCurrentChatRead() {
 		return
 	}
 
-	chatJID, err := types.ParseJID(sm.currentReceiver)
+	chatJID, err := types.ParseJID(sm.receiver())
 	if err != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
 		return
 	}
 
-	unreadMessages := sm.db.MarkChatRead(sm.currentReceiver)
+	unreadMessages := sm.db.MarkChatRead(sm.receiver())
 	if len(unreadMessages) == 0 {
 		sm.uiHandler.SetChats(sm.db.GetChatIds())
 		sm.uiHandler.PrintText("No unread messages in current chat")
@@ -552,7 +607,7 @@ func (sm *SessionManager) markCurrentChatRead() {
 	batches := make(map[string]*senderBatch)
 	for _, msg := range unreadMessages {
 		sender := chatJID
-		if strings.Contains(sm.currentReceiver, GROUPSUFFIX) && msg.SenderId != "" {
+		if strings.Contains(sm.receiver(), GROUPSUFFIX) && msg.SenderId != "" {
 			sender, err = types.ParseJID(msg.SenderId)
 			if err != nil {
 				continue
@@ -638,7 +693,7 @@ func (sm *SessionManager) openMessageURL(params []string) {
 }
 
 func (sm *SessionManager) sendMediaCommand(params []string, kind MessageKind) {
-	if sm.currentReceiver == "" {
+	if sm.receiver() == "" {
 		sm.printCommandUsage(commandNameForKind(kind), "-> only works in a chat")
 		return
 	}
@@ -647,7 +702,7 @@ func (sm *SessionManager) sendMediaCommand(params []string, kind MessageKind) {
 		return
 	}
 	path := strings.Join(params, " ")
-	sm.uiHandler.PrintError(sm.sendMedia(sm.currentReceiver, path, kind))
+	sm.uiHandler.PrintError(sm.sendMedia(sm.receiver(), path, kind))
 }
 
 func (sm *SessionManager) revokeMessage(params []string) {
@@ -675,7 +730,7 @@ func (sm *SessionManager) revokeMessage(params []string) {
 		return
 	}
 	sm.db.MarkMessageRevoked(msg.Id)
-	if sm.currentReceiver == msg.ChatId {
+	if sm.receiver() == msg.ChatId {
 		sm.uiHandler.NewScreen(sm.getMessages(msg.ChatId))
 	}
 	sm.uiHandler.PrintText("revoked: " + msg.Id)
@@ -793,10 +848,10 @@ func (sm *SessionManager) updateCurrentGroupSubject(params []string) {
 }
 
 func (sm *SessionManager) currentGroupJID() (types.JID, error) {
-	if sm.currentReceiver == "" || !strings.Contains(sm.currentReceiver, GROUPSUFFIX) {
+	if sm.receiver() == "" || !strings.Contains(sm.receiver(), GROUPSUFFIX) {
 		return types.JID{}, errors.New("not a group")
 	}
-	return types.ParseJID(sm.currentReceiver)
+	return types.ParseJID(sm.receiver())
 }
 
 func (sm *SessionManager) printCommandUsage(command, usage string) {
@@ -833,7 +888,7 @@ func (sm *SessionManager) sendText(wid, text string) {
 
 	newMsg := sm.outgoingMessageFromSendResponse(resp, wid, raw, MessageKindText, text, "", "")
 	sm.db.AddMessage(newMsg, false)
-	if sm.currentReceiver == wid {
+	if sm.receiver() == wid {
 		sm.uiHandler.NewMessage(newMsg)
 	}
 	sm.uiHandler.SetChats(sm.db.GetChatIds())
@@ -918,7 +973,7 @@ func (sm *SessionManager) sendMedia(chatID, path string, kind MessageKind) error
 	text := mediaDisplayText(kind, fileName, "")
 	newMsg := sm.outgoingMessageFromSendResponse(resp, chatID, raw, kind, text, mimeType, fileName)
 	sm.db.AddMessage(newMsg, false)
-	if sm.currentReceiver == chatID {
+	if sm.receiver() == chatID {
 		sm.uiHandler.NewMessage(newMsg)
 	}
 	sm.uiHandler.SetChats(sm.db.GetChatIds())
@@ -968,17 +1023,18 @@ type eventHandler struct {
 }
 
 func (eh *eventHandler) Handle(evt interface{}) {
+	defer recoverPanic(eh.sm, "event handler")
 	switch v := evt.(type) {
 	case *events.Message:
 		eh.handleLiveMessage(v)
 	case *events.HistorySync:
 		eh.handleHistorySync(v)
 	case *events.Connected:
-		eh.sm.StatusChannel <- StatusMsg{true, nil}
+		eh.sm.sendStatus(true)
 	case *events.Disconnected:
-		eh.sm.StatusChannel <- StatusMsg{false, nil}
+		eh.sm.sendStatus(false)
 	case *events.LoggedOut:
-		eh.sm.StatusChannel <- StatusMsg{false, nil}
+		eh.sm.sendStatus(false)
 		eh.sm.uiHandler.PrintText("Logged out: " + fmt.Sprintf("%v", v.Reason))
 	}
 }
@@ -991,7 +1047,7 @@ func (eh *eventHandler) handleLiveMessage(evt *events.Message) {
 
 	switch action {
 	case "revoke":
-		if eh.sm.db.MarkMessageRevoked(msg.Id) && eh.sm.currentReceiver == msg.ChatId {
+		if eh.sm.db.MarkMessageRevoked(msg.Id) && eh.sm.receiver() == msg.ChatId {
 			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(msg.ChatId))
 		}
 		eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
@@ -1000,9 +1056,9 @@ func (eh *eventHandler) handleLiveMessage(evt *events.Message) {
 		return
 	}
 
-	markUnread := !msg.FromMe && msg.ChatId != eh.sm.currentReceiver
+	markUnread := !msg.FromMe && msg.ChatId != eh.sm.receiver()
 	isNew := eh.sm.db.AddMessage(msg, markUnread)
-	if msg.ChatId == eh.sm.currentReceiver {
+	if msg.ChatId == eh.sm.receiver() {
 		if isNew {
 			eh.sm.uiHandler.NewMessage(msg)
 		} else {
@@ -1074,8 +1130,8 @@ func (eh *eventHandler) handleHistorySync(evt *events.HistorySync) {
 	}
 
 	eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
-	if eh.sm.currentReceiver != "" {
-		eh.sm.uiHandler.NewScreen(eh.sm.getMessages(eh.sm.currentReceiver))
+	if eh.sm.receiver() != "" {
+		eh.sm.uiHandler.NewScreen(eh.sm.getMessages(eh.sm.receiver()))
 	}
 }
 
@@ -1176,29 +1232,41 @@ func (eh *eventHandler) contactForMessage(info types.MessageInfo) (string, strin
 	return id, eh.getContactName(chat), eh.getContactShort(chat)
 }
 
-func (eh *eventHandler) getContactName(jid types.JID) string {
+// resolves (and caches) a contact; the SQL store is only hit once per jid,
+// not once per message
+func (eh *eventHandler) cachedContact(jid types.JID) Contact {
+	id := jid.String()
+	if c, ok := eh.sm.db.GetContact(id); ok {
+		return c
+	}
+	c := Contact{Id: id}
 	if eh.sm.client != nil && eh.sm.client.Store != nil && eh.sm.client.Store.Contacts != nil {
-		contact, err := eh.sm.client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil && contact.Found {
-			if contact.FullName != "" {
-				return contact.FullName
-			}
-			if contact.PushName != "" {
-				return contact.PushName
+		info, err := eh.sm.client.Store.Contacts.GetContact(context.Background(), jid)
+		if err == nil && info.Found {
+			c.Short = info.PushName
+			c.Name = info.FullName
+			if c.Name == "" {
+				c.Name = info.PushName
 			}
 		}
 	}
-	return eh.sm.db.GetIdName(jid.String())
+	if c.Name == "" {
+		c.Name = strings.TrimSuffix(strings.TrimSuffix(id, CONTACTSUFFIX), GROUPSUFFIX)
+	}
+	eh.sm.db.AddContact(c)
+	return c
+}
+
+func (eh *eventHandler) getContactName(jid types.JID) string {
+	return eh.cachedContact(jid).Name
 }
 
 func (eh *eventHandler) getContactShort(jid types.JID) string {
-	if eh.sm.client != nil && eh.sm.client.Store != nil && eh.sm.client.Store.Contacts != nil {
-		contact, err := eh.sm.client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil && contact.Found && contact.PushName != "" {
-			return contact.PushName
-		}
+	c := eh.cachedContact(jid)
+	if c.Short != "" {
+		return c.Short
 	}
-	return eh.sm.db.GetIdShort(jid.String())
+	return c.Name
 }
 
 func (sm *SessionManager) downloadMessage(msg Message, preview bool) (string, error) {

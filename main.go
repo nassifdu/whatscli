@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"codeberg.org/tslocum/cbind"
@@ -37,9 +40,73 @@ var sessionManager *messages.SessionManager
 var keyBindings *cbind.Configuration
 
 var uiHandler messages.UiMessageHandler
+var mouseEnabled = config.Config.Ui.Mouse
+
+// resolves a colour name or #rrggbb hex value from the config
+func col(name string) tcell.Color {
+	return tcell.GetColor(name)
+}
+
+// applies the configured colours to tview's global default styles so that
+// every widget (tree selection, input field, scrollbars..) follows the theme
+func applyTheme() {
+	c := config.Config.Colors
+	tview.Styles.PrimitiveBackgroundColor = col(c.Background)
+	tview.Styles.ContrastBackgroundColor = col(c.InputBackground)
+	tview.Styles.MoreContrastBackgroundColor = col(c.InputBackground)
+	tview.Styles.BorderColor = col(c.Borders)
+	tview.Styles.TitleColor = col(c.ListHeader)
+	tview.Styles.GraphicsColor = col(c.Borders)
+	tview.Styles.PrimaryTextColor = col(c.Text)
+	tview.Styles.SecondaryTextColor = col(c.ListHeader)
+	tview.Styles.TertiaryTextColor = col(c.Positive)
+	tview.Styles.InverseTextColor = col(c.Background)
+	tview.Styles.ContrastSecondaryTextColor = col(c.Text)
+}
+
+// writes a panic and its stack to the crash log
+func logCrash(where string, rec interface{}) {
+	msg := fmt.Sprintf("%s panic in %s: %v\n%s\n", time.Now().Format(time.RFC3339), where, rec, debug.Stack())
+	if f, err := os.OpenFile(config.GetCrashLogPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); err == nil {
+		f.WriteString(msg)
+		f.Close()
+	}
+}
+
+// coalesces many redraw requests (every text write asks for one) into one
+var drawPending bool
+var drawLock sync.Mutex
+
+func requestDraw() {
+	drawLock.Lock()
+	if drawPending {
+		drawLock.Unlock()
+		return
+	}
+	drawPending = true
+	drawLock.Unlock()
+	time.AfterFunc(30*time.Millisecond, func() {
+		drawLock.Lock()
+		drawPending = false
+		drawLock.Unlock()
+		app.QueueUpdateDraw(func() {})
+	})
+}
 
 func main() {
 	config.InitConfig()
+	applyTheme()
+	defer func() {
+		// restore the terminal and keep the stack if the UI ever panics
+		if rec := recover(); rec != nil {
+			if app != nil {
+				app.Stop()
+			}
+			logCrash("ui", rec)
+			fmt.Fprintf(os.Stderr, "whatscli crashed: %v\nDetails written to %s\n", rec, config.GetCrashLogPath())
+			os.Exit(1)
+		}
+	}()
 	uiHandler = UiHandler{}
 	sessionManager = &messages.SessionManager{}
 	sessionManager.Init(uiHandler)
@@ -51,15 +118,15 @@ func main() {
 	gridLayout.SetRows(1, 0, 1)
 	gridLayout.SetColumns(sideBarWidth, 0, sideBarWidth)
 	gridLayout.SetBorders(true)
-	gridLayout.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
-	gridLayout.SetBordersColor(tcell.ColorNames[config.Config.Colors.Borders])
+	gridLayout.SetBackgroundColor(col(config.Config.Colors.Background))
+	gridLayout.SetBordersColor(col(config.Config.Colors.Borders))
 
 	cmdPrefix := config.Config.General.CmdPrefix
 	topBar = tview.NewTextView()
 	topBar.SetDynamicColors(true)
 	topBar.SetScrollable(false)
 	topBar.SetText("[::b] WhatsCLI " + VERSION + "  [-::d]Type " + cmdPrefix + "help or press " + config.Config.Keymap.CommandHelp + " for help")
-	topBar.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
+	topBar.SetBackgroundColor(col(config.Config.Colors.Background))
 
 	infoBar = tview.NewTextView()
 	infoBar.SetDynamicColors(true)
@@ -69,18 +136,16 @@ func main() {
 		SetDynamicColors(true).
 		SetRegions(true).
 		SetWordWrap(true).
-		SetChangedFunc(func() {
-			app.Draw()
-		})
-	textView.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
-	textView.SetTextColor(tcell.ColorNames[config.Config.Colors.Text])
+		SetChangedFunc(requestDraw)
+	textView.SetBackgroundColor(col(config.Config.Colors.Background))
+	textView.SetTextColor(col(config.Config.Colors.Text))
 
 	PrintHelp()
 
 	textInput = tview.NewInputField()
-	textInput.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
-	textInput.SetFieldBackgroundColor(tcell.ColorNames[config.Config.Colors.InputBackground])
-	textInput.SetFieldTextColor(tcell.ColorNames[config.Config.Colors.InputText])
+	textInput.SetBackgroundColor(col(config.Config.Colors.Background))
+	textInput.SetFieldBackgroundColor(col(config.Config.Colors.InputBackground))
+	textInput.SetFieldTextColor(col(config.Config.Colors.InputText))
 	textInput.SetChangedFunc(func(change string) {
 		sndTxt = change
 	})
@@ -120,7 +185,9 @@ func main() {
 	gridLayout.AddItem(textInput, 2, 1, 1, 3, 0, 0, false)
 
 	app.SetRoot(gridLayout, true)
-	app.EnableMouse(true)
+	// mouse capture stops the terminal from selecting/copying text, so it is
+	// off by default (toggle with /mouse or ui.mouse in the config)
+	app.EnableMouse(config.Config.Ui.Mouse)
 	app.SetFocus(textInput)
 	if err := sessionManager.StartManager(); err != nil {
 		PrintError(err)
@@ -133,11 +200,11 @@ func main() {
 func MakeTree() *tview.TreeView {
 	rootDir := "Chats"
 	chatRoot = tview.NewTreeNode(rootDir).
-		SetColor(tcell.ColorNames[config.Config.Colors.ListHeader])
+		SetColor(col(config.Config.Colors.ListHeader))
 	treeView = tview.NewTreeView().
 		SetRoot(chatRoot).
 		SetCurrentNode(chatRoot)
-	treeView.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
+	treeView.SetBackgroundColor(col(config.Config.Colors.Background))
 
 	// If a chat was selected, open it.
 	treeView.SetChangedFunc(func(node *tview.TreeNode) {
@@ -236,9 +303,16 @@ func safeReadClipboard() (clip string, err error) {
 	return clipboard.ReadAll("clipboard")
 }
 
-func handleQuit(ev *tcell.EventKey) *tcell.EventKey {
-	sessionManager.CommandChannel <- messages.Command{"disconnect", nil}
+func quitApp() {
+	select {
+	case sessionManager.CommandChannel <- messages.Command{"disconnect", nil}:
+	default:
+	}
 	app.Stop()
+}
+
+func handleQuit(ev *tcell.EventKey) *tcell.EventKey {
+	quitApp()
 	return nil
 }
 
@@ -436,6 +510,7 @@ func PrintCommands() {
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"disconnect[::-]  = Close the connection")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"logout[::-]  = Remove login data from computer")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"reset[::-]  = Remove stored session and reconnect cleanly")
+	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"mouse[::-]  = Toggle mouse support (off = terminal text selection)")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"quit [::-]or[::b]", config.Config.Keymap.CommandQuit, "[::-] = Exit app")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "[-::-]Chat[-::-]")
@@ -481,8 +556,18 @@ func EnterCommand(key tcell.Key) {
 		return
 	}
 	if sndTxt == cmdPrefix+"quit" {
-		sessionManager.CommandChannel <- messages.Command{"disconnect", nil}
-		app.Stop()
+		quitApp()
+		return
+	}
+	if sndTxt == cmdPrefix+"mouse" {
+		mouseEnabled = !mouseEnabled
+		app.EnableMouse(mouseEnabled)
+		if mouseEnabled {
+			PrintText("mouse on: click/scroll work, hold Option/Shift to select text")
+		} else {
+			PrintText("mouse off: select and copy text with the terminal")
+		}
+		textInput.SetText("")
 		return
 	}
 	if strings.HasPrefix(sndTxt, cmdPrefix) {
@@ -617,21 +702,21 @@ func SetDisplayedChat(wid messages.Chat) {
 	currentReceiver = wid
 	textView.Clear()
 	textView.SetTitle(wid.Name)
-	sessionManager.CommandChannel <- messages.Command{"select", []string{currentReceiver.Id}}
+	sessionManager.SelectChat(currentReceiver.Id)
 }
 
 // get a string representation of all messages for chat
 func getMessagesString(msgs []messages.Message) string {
-	out := ""
-	for _, msg := range msgs {
-		out += getTextMessageString(&msg)
-		out += "\n"
+	var out strings.Builder
+	for i := range msgs {
+		out.WriteString(getTextMessageString(&msgs[i]))
+		out.WriteString("\n")
 	}
-	return out
+	return out.String()
 }
 
 // create a formatted string with regions based on message ID from a text message
-//TODO: optimize, use Sprintf etc
+// TODO: optimize, use Sprintf etc
 func getTextMessageString(msg *messages.Message) string {
 	colorMe := config.Config.Colors.ChatMe
 	colorContact := config.Config.Colors.ChatContact
@@ -648,7 +733,7 @@ func getTextMessageString(msg *messages.Message) string {
 	if msg.FromMe { //msg from me
 		out += "[-::d](" + time + ") [" + colorMe + "::b]Me: [-::-]" + text
 	} else { // message from others
-		out += "[-::d](" + time + ") [" + colorContact + "::b]" + msg.ContactShort + ": [-::-]" + text
+		out += "[-::d](" + time + ") [" + colorContact + "::b]" + tview.Escape(msg.ContactShort) + ": [-::-]" + text
 	}
 	out += "[\"\"]"
 	return out
@@ -666,10 +751,21 @@ func (u UiHandler) NewMessage(msg messages.Message) {
 }
 
 func (u UiHandler) NewScreen(msgs []messages.Message) {
+	// big groups can hold thousands of messages: only render the latest ones
+	// (the rest stays in memory) so switching chats stays instant
+	hidden := 0
+	if max := config.Config.General.MaxDisplayMessages; max > 0 && len(msgs) > max {
+		hidden = len(msgs) - max
+		msgs = msgs[hidden:]
+	}
+	screen := getMessagesString(msgs)
+	if hidden > 0 {
+		screen = fmt.Sprintf("[::d] ~~~ %d older messages hidden ~~~[::-]\n", hidden) + screen
+	}
 	go app.QueueUpdateDraw(func() {
 		textView.Clear()
-		screen := getMessagesString(msgs)
 		textView.SetText(screen)
+		textView.ScrollToEnd()
 		curRegions = msgs
 		if screen == "" {
 			if currentReceiver.Id == "" {
@@ -683,6 +779,30 @@ func (u UiHandler) NewScreen(msgs []messages.Message) {
 
 // loads the chat data from storage to the TreeView
 func (u UiHandler) SetChats(ids []messages.Chat) {
+	// rebuilding the tree is expensive and history sync fires this for every
+	// batch: only keep the latest list and rebuild at most every 200ms
+	chatsLock.Lock()
+	pendingChats = ids
+	if chatsScheduled {
+		chatsLock.Unlock()
+		return
+	}
+	chatsScheduled = true
+	chatsLock.Unlock()
+	time.AfterFunc(200*time.Millisecond, func() {
+		chatsLock.Lock()
+		latest := pendingChats
+		chatsScheduled = false
+		chatsLock.Unlock()
+		u.applyChats(latest)
+	})
+}
+
+var chatsLock sync.Mutex
+var pendingChats []messages.Chat
+var chatsScheduled bool
+
+func (u UiHandler) applyChats(ids []messages.Chat) {
 	go app.QueueUpdateDraw(func() {
 		chatRoot.ClearChildren()
 		oldId := currentReceiver.Id
@@ -691,6 +811,7 @@ func (u UiHandler) SetChats(ids []messages.Chat) {
 			if name == "" {
 				name = strings.TrimSuffix(strings.TrimSuffix(element.Id, messages.GROUPSUFFIX), messages.CONTACTSUFFIX)
 			}
+			name = tview.Escape(name)
 			if element.Unread > 0 {
 				name += " ([" + config.Config.Colors.UnreadCount + "]" + fmt.Sprint(element.Unread) + "[-])"
 				//tim := time.Unix(element.LastMessage, 0)
@@ -703,9 +824,9 @@ func (u UiHandler) SetChats(ids []messages.Chat) {
 				SetReference(element).
 				SetSelectable(true)
 			if element.IsGroup {
-				node.SetColor(tcell.ColorNames[config.Config.Colors.ListGroup])
+				node.SetColor(col(config.Config.Colors.ListGroup))
 			} else {
-				node.SetColor(tcell.ColorNames[config.Config.Colors.ListContact])
+				node.SetColor(col(config.Config.Colors.ListContact))
 			}
 			// store new currentReceiver, else the selection on the left goes off
 			if element.Id == oldId {

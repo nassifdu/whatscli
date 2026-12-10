@@ -222,6 +222,14 @@ func (md *MessageDatabase) MarkMessageRevoked(messageID string) bool {
 	return true
 }
 
+// GetContact returns a cached contact.
+func (md *MessageDatabase) GetContact(id string) (Contact, bool) {
+	md.contactLock.RLock()
+	defer md.contactLock.RUnlock()
+	c, ok := md.contacts[id]
+	return c, ok
+}
+
 // AddContact adds or updates a contact in the database.
 func (md *MessageDatabase) AddContact(contact Contact) {
 	md.contactLock.Lock()
