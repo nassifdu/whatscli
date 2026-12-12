@@ -8,8 +8,6 @@ import (
 	"sync"
 	"time"
 
-	waProto "go.mau.fi/whatsmeow/binary/proto"
-	"google.golang.org/protobuf/proto"
 )
 
 // Messages and chats are kept in memory for speed and mirrored to a local
@@ -55,6 +53,7 @@ type persister struct {
 	deadChats  map[string]struct{}
 	stop       chan struct{}
 	done       chan struct{}
+	ro         *sql.DB // read-only, for raw data lookups
 }
 
 // OpenFile loads stored messages and chats from path and starts writing
@@ -91,8 +90,23 @@ func (md *MessageDatabase) OpenFile(path string) error {
 		done:       make(chan struct{}),
 	}
 	go md.flushLoop()
+	// raw messages stay on disk until something needs one; a second,
+	// read-only connection so a lookup never waits for a write
+	if ro, err := sql.Open("sqlite3", "file:"+path+"?mode=ro&_journal_mode=WAL&_busy_timeout=10000"); err == nil {
+		md.persist.ro = ro
+		rawLoader = func(id string) []byte {
+			var b []byte
+			if ro.QueryRow(`SELECT raw FROM messages WHERE id = ?`, id).Scan(&b) != nil {
+				return nil
+			}
+			return b
+		}
+	}
 	return nil
 }
+
+// fetches a message's raw data from disk (set by OpenFile)
+var rawLoader func(id string) []byte
 
 func (md *MessageDatabase) loadFrom(db *sql.DB) error {
 	rows, err := db.Query(`SELECT id, is_group, name, unread, last_message, COALESCE(community, 0), COALESCE(parent, '') FROM chats`)
@@ -115,7 +129,7 @@ func (md *MessageDatabase) loadFrom(db *sql.DB) error {
 	rows.Close()
 
 	rows, err = db.Query(`SELECT id, chat_id, sender_id, contact_id, contact_name, contact_short, ts,
-		from_me, forwarded, text, kind, mime, file_name, unread, raw, COALESCE(status, 0),
+		from_me, forwarded, text, kind, mime, file_name, unread, COALESCE(status, 0),
 		COALESCE(quoted_id, ''), COALESCE(quoted_sender, ''), COALESCE(quoted_name, ''),
 		COALESCE(quoted_text, ''), COALESCE(reactions, '') FROM messages ORDER BY ts`)
 	if err != nil {
@@ -124,33 +138,38 @@ func (md *MessageDatabase) loadFrom(db *sql.DB) error {
 	defer rows.Close()
 	md.messageLock.Lock()
 	defer md.messageLock.Unlock()
+	// ids and names repeat across thousands of messages: keep one copy each
+	pool := map[string]string{}
+	intern := func(s *string) {
+		if v, ok := pool[*s]; ok {
+			*s = v
+		} else {
+			pool[*s] = *s
+		}
+	}
 	for rows.Next() {
 		var m Message
 		var fromMe, forwarded, unread int
 		var kind string
-		var raw []byte
 		var reactions string
 		if err := rows.Scan(&m.Id, &m.ChatId, &m.SenderId, &m.ContactId, &m.ContactName, &m.ContactShort,
-			&m.Timestamp, &fromMe, &forwarded, &m.Text, &kind, &m.MimeType, &m.FileName, &unread, &raw,
+			&m.Timestamp, &fromMe, &forwarded, &m.Text, &kind, &m.MimeType, &m.FileName, &unread,
 			&m.Status, &m.QuotedId, &m.QuotedSender, &m.QuotedName, &m.QuotedText, &reactions); err != nil {
 			continue
+		}
+		for _, s := range []*string{&m.ChatId, &m.SenderId, &m.ContactId, &m.ContactName, &m.ContactShort,
+			&m.MimeType, &m.QuotedSender, &m.QuotedName} {
+			intern(s)
 		}
 		m.FromMe, m.Forwarded, m.Unread = fromMe != 0, forwarded != 0, unread != 0
 		m.Kind = MessageKind(kind)
 		if reactions != "" {
 			json.Unmarshal([]byte(reactions), &m.Reactions)
 		}
-		if len(raw) > 0 {
-			pm := &waProto.Message{}
-			if proto.Unmarshal(raw, pm) == nil {
-				m.RawMessage = pm
-			}
-		}
-		if _, dup := md.messagesById[m.Id]; dup {
+		if _, dup := md.msgIndex[m.Id]; dup {
 			continue
 		}
-		md.messagesById[m.Id] = m
-		md.messages[m.ChatId] = append(md.messages[m.ChatId], m)
+		md.appendMsgLocked(m)
 	}
 	md.fixUnreadCountsLocked()
 	return rows.Err()
@@ -244,7 +263,7 @@ func (md *MessageDatabase) flush() {
 	msgs := make([]Message, 0, len(msgIds))
 	md.messageLock.RLock()
 	for id := range msgIds {
-		if m, ok := md.messagesById[id]; ok {
+		if m, ok := md.getMsgLocked(id); ok {
 			msgs = append(msgs, m)
 		}
 	}
@@ -263,10 +282,19 @@ func (md *MessageDatabase) flush() {
 		md.requeue(msgIds, chatIds, deadIds)
 		return
 	}
-	msgStmt, err1 := tx.Prepare(`INSERT OR REPLACE INTO messages (id, chat_id, sender_id, contact_id,
+	// raw is only in memory for new messages (see Message.Proto): a NULL
+	// here keeps the stored one, an empty blob (a revoked message) clears it
+	msgStmt, err1 := tx.Prepare(`INSERT INTO messages (id, chat_id, sender_id, contact_id,
 		contact_name, contact_short, ts, from_me, forwarded, text, kind, mime, file_name, unread, raw,
 		status, quoted_id, quoted_sender, quoted_name, quoted_text, reactions)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET chat_id = excluded.chat_id, sender_id = excluded.sender_id,
+		contact_id = excluded.contact_id, contact_name = excluded.contact_name,
+		contact_short = excluded.contact_short, ts = excluded.ts, from_me = excluded.from_me,
+		forwarded = excluded.forwarded, text = excluded.text, kind = excluded.kind, mime = excluded.mime,
+		file_name = excluded.file_name, unread = excluded.unread, raw = COALESCE(excluded.raw, messages.raw),
+		status = excluded.status, quoted_id = excluded.quoted_id, quoted_sender = excluded.quoted_sender,
+		quoted_name = excluded.quoted_name, quoted_text = excluded.quoted_text, reactions = excluded.reactions`)
 	chatStmt, err2 := tx.Prepare(`INSERT OR REPLACE INTO chats (id, is_group, name, unread, last_message, community, parent)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`)
 	if err1 != nil || err2 != nil {
@@ -275,9 +303,9 @@ func (md *MessageDatabase) flush() {
 		return
 	}
 	for _, m := range msgs {
-		var raw []byte
-		if m.RawMessage != nil {
-			raw, _ = proto.Marshal(m.RawMessage)
+		var raw interface{}
+		if m.RawData != nil {
+			raw = m.RawData
 		}
 		msgStmt.Exec(m.Id, m.ChatId, m.SenderId, m.ContactId, m.ContactName, m.ContactShort,
 			int64(m.Timestamp), b2i(m.FromMe), b2i(m.Forwarded), m.Text, string(m.Kind), m.MimeType,
@@ -292,7 +320,29 @@ func (md *MessageDatabase) flush() {
 	}
 	if err := tx.Commit(); err != nil {
 		md.requeue(msgIds, chatIds, deadIds)
+		return
 	}
+	// saved: their raw data is on disk now, so memory can let it go (unless
+	// it was replaced in the meantime)
+	md.messageLock.Lock()
+	for _, saved := range msgs {
+		if saved.RawData == nil {
+			continue
+		}
+		if m, ok := md.getMsgLocked(saved.Id); ok && sameBytes(m.RawData, saved.RawData) {
+			m.RawData = nil
+			md.setMsgLocked(m)
+		}
+	}
+	md.messageLock.Unlock()
+}
+
+// whether a and b are the same slice (not just equal contents)
+func sameBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return len(a) == 0 || &a[0] == &b[0]
 }
 
 func (md *MessageDatabase) requeue(msgIds, chatIds, deadIds map[string]struct{}) {
@@ -319,6 +369,10 @@ func (md *MessageDatabase) Close() {
 	close(p.stop)
 	<-p.done
 	p.db.Close()
+	if p.ro != nil {
+		rawLoader = nil
+		p.ro.Close()
+	}
 }
 
 func b2i(b bool) int {

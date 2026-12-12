@@ -24,7 +24,7 @@ var imageCache sync.Map // id+box -> *stickerPixels
 
 func imageArt(msg *messages.Message, maxWidth int) string {
 	ui := config.Config.Ui
-	if !ui.Images || ui.ImageWidth <= 0 || ui.ImageHeight <= 0 || msg.RawMessage == nil {
+	if !ui.Images || ui.ImageWidth <= 0 || ui.ImageHeight <= 0 {
 		return ""
 	}
 	boxW, boxH := ui.ImageWidth, ui.ImageHeight*2 // pixels
@@ -43,9 +43,10 @@ func imageArt(msg *messages.Message, maxWidth int) string {
 		return halfBlocks(px, msg.FromMe)
 	}
 	px := &stickerPixels{}
-	thumb := msg.RawMessage.GetImageMessage().GetJPEGThumbnail()
+	raw := msg.Proto()
+	thumb := raw.GetImageMessage().GetJPEGThumbnail()
 	if len(thumb) == 0 {
-		thumb = msg.RawMessage.GetVideoMessage().GetJPEGThumbnail() // the status feed previews videos too
+		thumb = raw.GetVideoMessage().GetJPEGThumbnail() // the status feed previews videos too
 	}
 	if len(thumb) > 0 {
 		if img, _, err := image.Decode(bytes.NewReader(thumb)); err == nil {

@@ -21,7 +21,7 @@ func TestStatusFeed(t *testing.T) {
 	msgs := []messages.Message{
 		{Id: "old", ContactId: ana, ContactShort: "Ana", Kind: messages.MessageKindText, Text: "expired", Timestamp: now - 90000},
 		{Id: "b1", ContactId: bia, ContactShort: "Bia", Kind: messages.MessageKindText, Text: "seen one", Timestamp: now - 7200},
-		{Id: "a1", ContactId: ana, ContactShort: "Ana", Kind: messages.MessageKindText, Text: "running late", RawMessage: card, Timestamp: now - 3600, Unread: true},
+		{Id: "a1", ContactId: ana, ContactShort: "Ana", Kind: messages.MessageKindText, Text: "running late", RawData: messages.PackProto(card), Timestamp: now - 3600, Unread: true},
 		{Id: "a2", ContactId: ana, ContactShort: "Ana", Kind: messages.MessageKindText, Text: "second", Timestamp: now - 60, Unread: true},
 	}
 	statusNewIds = map[string]bool{}

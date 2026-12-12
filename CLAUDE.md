@@ -25,6 +25,8 @@ Fork of normen/whatscli: a terminal WhatsApp client in Go on whatsmeow, with a t
 
 ## Gotchas
 
+- `Message.RawData` (the packed WhatsApp proto) is nil for history loaded from disk and for messages already saved; always read it through `msg.Proto()`, which fetches it from SQLite. Saves keep the stored raw unless RawData is set (an empty, non-nil slice clears it). Messages are stored once, in `md.messages[chat]`, with `msgIndex` pointing at them: re-index a chat (`indexChatLocked`) after reordering it.
+
 - tview calls a widget's SetMouseCapture before checking the event is inside it: every capture must check InRect.
 - tview measures widths with uniseg, tcell with go-runewidth. Flags, standalone zero-width characters and some symbols disagree and shift rows. Pass display text through `clean()`.
 - Chat kinds come from the JID: `@g.us` group (IsCommunity for communities), `@newsletter` channel, `@broadcast` broadcast list, `status@broadcast` the status feed, otherwise a contact.

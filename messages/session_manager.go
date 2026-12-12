@@ -1127,7 +1127,7 @@ func (sm *SessionManager) sendReply(chatID, quotedID, text string) {
 		ContextInfo: &waProto.ContextInfo{
 			StanzaID:      proto.String(quotedID),
 			Participant:   proto.String(participant),
-			QuotedMessage: quoted.RawMessage,
+			QuotedMessage: quoted.Proto(),
 		},
 	}}
 	if fromStatus {
@@ -1267,7 +1267,7 @@ func (sm *SessionManager) outgoingMessageFromSendResponse(resp whatsmeow.SendRes
 		Kind:         kind,
 		MimeType:     mimeType,
 		FileName:     fileName,
-		RawMessage:   raw,
+		RawData:      PackProto(raw),
 		Status:       StatusSent,
 	}
 }
@@ -1679,7 +1679,7 @@ func (eh *eventHandler) messageFromInfoBase(info types.MessageInfo, raw *waProto
 		ContactShort: contactShort,
 		Timestamp:    uint64(info.Timestamp.Unix()),
 		FromMe:       info.IsFromMe,
-		RawMessage:   raw,
+		RawData:      PackProto(raw),
 	}
 
 	switch {
@@ -1815,28 +1815,29 @@ func (sm *SessionManager) downloadMessage(msg Message, preview bool) (string, er
 }
 
 func downloadableFromMessage(msg Message) (whatsmeow.DownloadableMessage, error) {
-	if msg.RawMessage == nil {
+	raw := msg.Proto()
+	if raw == nil {
 		return nil, errors.New("This is not a downloadable message")
 	}
 	switch msg.Kind {
 	case MessageKindImage:
-		if media := msg.RawMessage.GetImageMessage(); media != nil {
+		if media := raw.GetImageMessage(); media != nil {
 			return media, nil
 		}
 	case MessageKindVideo:
-		if media := msg.RawMessage.GetVideoMessage(); media != nil {
+		if media := raw.GetVideoMessage(); media != nil {
 			return media, nil
 		}
 	case MessageKindAudio:
-		if media := msg.RawMessage.GetAudioMessage(); media != nil {
+		if media := raw.GetAudioMessage(); media != nil {
 			return media, nil
 		}
 	case MessageKindDocument:
-		if media := msg.RawMessage.GetDocumentMessage(); media != nil {
+		if media := raw.GetDocumentMessage(); media != nil {
 			return media, nil
 		}
 	case MessageKindSticker:
-		if media := msg.RawMessage.GetStickerMessage(); media != nil {
+		if media := raw.GetStickerMessage(); media != nil {
 			return media, nil
 		}
 	}

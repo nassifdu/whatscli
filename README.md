@@ -22,7 +22,7 @@ Optional, for media:
 - **ffmpeg** plays voice notes and audio (with speed and seeking) and draws stickers. `mpv` works for audio too.
 - **jp2a** for the `s` (show image) command; without it whatscli draws the image itself.
 
-From a checkout, `./install.sh` builds that checkout, or build it yourself with `go build -o ~/.local/bin/whatscli .`. The script also reads `BIN_DIR` (where the binary goes) and `WHATSCLI_SRC` (where the source is kept).
+From a checkout, `./install.sh` builds that checkout, or build it yourself with `go build -ldflags "-s -w" -o ~/.local/bin/whatscli .`. The script also reads `BIN_DIR` (where the binary goes) and `WHATSCLI_SRC` (where the source is kept).
 
 The upstream Homebrew and AUR packages install the original whatscli, not this fork.
 

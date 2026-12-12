@@ -143,7 +143,7 @@ func statusCard(m *messages.Message, max int) []string {
 		w = max
 	}
 	bg, fgc := "#3d6b6b", "#f0ead8"
-	if ext := m.RawMessage.GetExtendedTextMessage(); ext != nil {
+	if ext := m.Proto().GetExtendedTextMessage(); ext != nil {
 		if a := ext.GetBackgroundArgb(); a != 0 {
 			bg = fmt.Sprintf("#%06x", a&0xffffff)
 		}

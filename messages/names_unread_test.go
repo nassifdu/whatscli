@@ -35,8 +35,8 @@ func TestRefreshContactNames(t *testing.T) {
 	if !md.RefreshContactNames(id) {
 		t.Fatal("nothing changed")
 	}
-	if md.chats[id].Name != "New Name" || md.messagesById["a"].ContactName != "New Name" || md.messages[id][0].ContactName != "New Name" {
-		t.Fatalf("not renamed: %q %q", md.chats[id].Name, md.messagesById["a"].ContactName)
+	if md.chats[id].Name != "New Name" || md.byID("a").ContactName != "New Name" || md.messages[id][0].ContactName != "New Name" {
+		t.Fatalf("not renamed: %q %q", md.chats[id].Name, md.byID("a").ContactName)
 	}
 	if md.RefreshContactNames(id) {
 		t.Fatal("second refresh should be a no-op")
@@ -62,8 +62,8 @@ func TestRefreshContactNamesFixesQuotes(t *testing.T) {
 	md.AddMessage(Message{Id: "y", ChatId: g, ContactId: "9@s.whatsapp.net", QuotedSender: id, QuotedName: "You", Timestamp: 2}, false)
 	md.SetContact(Contact{Id: id, Name: "Saved", Short: "Pushy"})
 	md.RefreshContactNames(id)
-	if md.messagesById["q"].QuotedName != "Saved" || md.messagesById["y"].QuotedName != "You" {
-		t.Fatalf("quotes: %q %q", md.messagesById["q"].QuotedName, md.messagesById["y"].QuotedName)
+	if md.byID("q").QuotedName != "Saved" || md.byID("y").QuotedName != "You" {
+		t.Fatalf("quotes: %q %q", md.byID("q").QuotedName, md.byID("y").QuotedName)
 	}
 }
 
@@ -79,17 +79,17 @@ func TestMarkChatReadUntil(t *testing.T) {
 	if !md.MarkChatReadUntil(c, []string{"2"}, 250) {
 		t.Fatal("nothing changed")
 	}
-	if md.messagesById["1"].Unread || md.messagesById["2"].Unread || !md.messagesById["3"].Unread || md.chats[c].Unread != 1 {
-		t.Fatalf("unread: %v %v %v chat=%d", md.messagesById["1"].Unread, md.messagesById["2"].Unread, md.messagesById["3"].Unread, md.chats[c].Unread)
+	if md.byID("1").Unread || md.byID("2").Unread || !md.byID("3").Unread || md.chats[c].Unread != 1 {
+		t.Fatalf("unread: %v %v %v chat=%d", md.byID("1").Unread, md.byID("2").Unread, md.byID("3").Unread, md.chats[c].Unread)
 	}
 	// an older message replayed after the receipt (reconnect) is not unread
 	md.AddMessage(Message{Id: "0", ChatId: c, ContactId: c, Timestamp: 150}, true)
-	if md.messagesById["0"].Unread || md.chats[c].Unread != 1 {
+	if md.byID("0").Unread || md.chats[c].Unread != 1 {
 		t.Fatalf("replayed message counted: chat=%d", md.chats[c].Unread)
 	}
 	// a receipt listing a message newer than its own time covers that message
 	md.MarkChatReadUntil(c, []string{"3"}, 10)
-	if md.messagesById["3"].Unread || md.chats[c].Unread != 0 {
+	if md.byID("3").Unread || md.chats[c].Unread != 0 {
 		t.Fatalf("listed message still unread: chat=%d", md.chats[c].Unread)
 	}
 }

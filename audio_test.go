@@ -102,8 +102,8 @@ func TestBrailleWave(t *testing.T) {
 }
 
 func TestAudioBodyShowsLengthAndProgress(t *testing.T) {
-	msg := messages.Message{Id: "v1", Kind: messages.MessageKindAudio, RawMessage: &waProto.Message{
-		AudioMessage: &waProto.AudioMessage{Seconds: proto.Uint32(23), PTT: proto.Bool(true), Waveform: make([]byte, 64)}}}
+	msg := messages.Message{Id: "v1", Kind: messages.MessageKindAudio, RawData: messages.PackProto(&waProto.Message{
+		AudioMessage: &waProto.AudioMessage{Seconds: proto.Uint32(23), PTT: proto.Bool(true), Waveform: make([]byte, 64)}})}
 	plain := stripTags(audioBody(&msg, 80))
 	if !strings.HasPrefix(plain, "▶  ") || !strings.HasSuffix(plain, "  0:23") {
 		t.Fatalf("idle: %q", plain)

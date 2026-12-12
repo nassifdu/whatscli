@@ -5,6 +5,7 @@ import (
 	"io"
 
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 // TODO: move these funcs/interface to channels
@@ -78,7 +79,9 @@ type Message struct {
 	MimeType     string
 	FileName     string
 	Unread       bool
-	RawMessage   *waProto.Message
+	// the message as WhatsApp sent it, packed (see Proto): unpacked, a
+	// year of history takes several times the memory
+	RawData []byte
 	// delivery state of messages you sent
 	Status MessageStatus
 	// set when this message replies to another one
@@ -131,3 +134,31 @@ type Contact struct {
 const GROUPSUFFIX = "@g.us"
 const CONTACTSUFFIX = "@s.whatsapp.net"
 const STATUSSUFFIX = "status@broadcast"
+
+// Proto unpacks the message as WhatsApp sent it; nil if it was not kept
+func (m Message) Proto() *waProto.Message {
+	data := m.RawData
+	if data == nil && rawLoader != nil && m.Id != "" {
+		data = rawLoader(m.Id) // history: kept on disk only
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	pm := &waProto.Message{}
+	if proto.Unmarshal(data, pm) != nil {
+		return nil
+	}
+	return pm
+}
+
+// PackProto packs a message for Message.RawData
+func PackProto(pm *waProto.Message) []byte {
+	if pm == nil {
+		return nil
+	}
+	b, err := proto.Marshal(pm)
+	if err != nil {
+		return nil
+	}
+	return b
+}

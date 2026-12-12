@@ -1479,7 +1479,8 @@ func (u UiHandler) NewScreen(msgs []messages.Message) {
 	hidden := 0
 	if max := config.Config.General.MaxDisplayMessages; max > 0 && len(msgs) > max {
 		hidden = len(msgs) - max
-		msgs = msgs[hidden:]
+		// a copy, so the whole chat handed in can be freed
+		msgs = append([]messages.Message(nil), msgs[hidden:]...)
 	}
 	go app.QueueUpdateDraw(func() {
 		if len(msgs) == 0 {

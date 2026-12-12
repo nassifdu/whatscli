@@ -75,7 +75,8 @@ fi
 
 say "Building (the first build takes a minute or two)"
 mkdir -p "$BIN_DIR"
-(cd "$SRC" && CGO_ENABLED=1 go build -o "$BIN_DIR/whatscli" .)
+# -s -w drop debug symbols: a third smaller
+(cd "$SRC" && CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" -o "$BIN_DIR/whatscli" .)
 say "Installed $BIN_DIR/whatscli"
 
 case ":$PATH:" in

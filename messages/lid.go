@@ -92,12 +92,12 @@ func (md *MessageDatabase) MergeChat(from, to string, who func(string) string) {
 			}
 			m.Reactions = r
 		}
-		md.messagesById[m.Id] = m
 		md.messages[to] = append(md.messages[to], m)
 		md.markMsgDirty(m.Id)
 	}
 	msgs := md.messages[to]
 	sort.SliceStable(msgs, func(i, j int) bool { return msgs[i].Timestamp < msgs[j].Timestamp })
+	md.indexChatLocked(to)
 	md.messageLock.Unlock()
 
 	md.chatLock.Lock()

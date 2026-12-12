@@ -91,7 +91,7 @@ func playerArgs(player string, from, speed float64) (args []string, seeks bool) 
 
 // length of a voice note in seconds (0 when WhatsApp did not say)
 func audioDuration(msg messages.Message) float64 {
-	return float64(msg.RawMessage.GetAudioMessage().GetSeconds())
+	return float64(msg.Proto().GetAudioMessage().GetSeconds())
 }
 
 // plays msg's clip from the start, or from where it was clicked; opening
@@ -255,7 +255,7 @@ func playNextVoiceNote(done messages.Message) {
 				continue
 			}
 			next := curRegions[i+1]
-			if next.Kind == messages.MessageKindAudio && next.RawMessage.GetAudioMessage().GetPTT() {
+			if next.Kind == messages.MessageKindAudio && next.Proto().GetAudioMessage().GetPTT() {
 				go func() { sessionManager.CommandChannel <- messages.Command{Name: "open", Params: []string{next.Id}} }()
 			}
 			return

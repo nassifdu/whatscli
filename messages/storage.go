@@ -12,7 +12,9 @@ import (
 // MessageDatabase stores messages and contact data.
 type MessageDatabase struct {
 	messages     map[string][]Message
-	messagesById map[string]Message
+	// where each message is: its chat and position in md.messages[chat]
+	// (the messages are stored once; this used to be a full second copy)
+	msgIndex map[string]msgLoc
 	chats        map[string]Chat
 	contacts     map[string]Contact
 
@@ -33,7 +35,7 @@ type MessageDatabase struct {
 // Init initializes the message database.
 func (md *MessageDatabase) Init() {
 	md.messages = make(map[string][]Message)
-	md.messagesById = make(map[string]Message)
+	md.msgIndex = make(map[string]msgLoc)
 	md.chats = make(map[string]Chat)
 	md.contacts = make(map[string]Contact)
 	md.readUntil = make(map[string]uint64)
@@ -47,10 +49,10 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 	if markUnread && msg.Timestamp <= md.readUntil[msg.ChatId] {
 		markUnread = false
 	}
-	if existing, ok := md.messagesById[msg.Id]; ok {
+	if existing, ok := md.getMsgLocked(msg.Id); ok {
 		// Keep the first version, but upgrade metadata if the newer message has richer data.
-		if existing.RawMessage == nil && msg.RawMessage != nil {
-			existing.RawMessage = msg.RawMessage
+		if existing.RawData == nil && len(msg.RawData) > 0 {
+			existing.RawData = msg.RawData
 		}
 		if existing.Kind == MessageKindUnknown && msg.Kind != MessageKindUnknown {
 			existing.Kind = msg.Kind
@@ -77,8 +79,7 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 		// a message delivered twice (reconnects, retries) only counts once
 		countIt := markUnread && !existing.Unread
 		existing.Unread = existing.Unread || markUnread
-		md.messagesById[msg.Id] = existing
-		md.replaceMessageLocked(existing)
+		md.setMsgLocked(existing)
 		md.markMsgDirty(msg.Id)
 		md.updateChatFromMessageLocked(existing, countIt)
 		return false
@@ -94,8 +95,7 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 		}
 		delete(md.pendingReactions, msg.Id)
 	}
-	md.messagesById[msg.Id] = msg
-	md.messages[msg.ChatId] = append(md.messages[msg.ChatId], msg)
+	md.appendMsgLocked(msg)
 	md.markMsgDirty(msg.Id)
 	md.updateChatFromMessageLocked(msg, markUnread)
 	return true
@@ -107,7 +107,7 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 func (md *MessageDatabase) SetReaction(targetID, who, emoji string) string {
 	md.messageLock.Lock()
 	defer md.messageLock.Unlock()
-	msg, ok := md.messagesById[targetID]
+	msg, ok := md.getMsgLocked(targetID)
 	if !ok {
 		if md.pendingReactions == nil {
 			md.pendingReactions = map[string]map[string]string{}
@@ -133,21 +133,59 @@ func (md *MessageDatabase) SetReaction(targetID, who, emoji string) string {
 		r[who] = emoji
 	}
 	msg.Reactions = r
-	md.messagesById[targetID] = msg
-	md.replaceMessageLocked(msg)
+	md.setMsgLocked(msg)
 	md.markMsgDirty(targetID)
 	return msg.ChatId
 }
 
-func (md *MessageDatabase) replaceMessageLocked(msg Message) {
-	msgs := md.messages[msg.ChatId]
-	for idx, current := range msgs {
-		if current.Id == msg.Id {
-			msgs[idx] = msg
-			md.messages[msg.ChatId] = msgs
-			return
+type msgLoc struct {
+	chat string
+	idx  int
+}
+
+// the stored message with this id
+func (md *MessageDatabase) getMsgLocked(id string) (Message, bool) {
+	loc, ok := md.msgIndex[id]
+	if !ok {
+		return Message{}, false
+	}
+	msgs := md.messages[loc.chat]
+	if loc.idx >= len(msgs) || msgs[loc.idx].Id != id {
+		return Message{}, false
+	}
+	return msgs[loc.idx], true
+}
+
+// byID is getMsgLocked without the found flag (for tests)
+func (md *MessageDatabase) byID(id string) Message {
+	m, _ := md.getMsgLocked(id)
+	return m
+}
+
+// stores a changed message in its place
+func (md *MessageDatabase) setMsgLocked(msg Message) {
+	if loc, ok := md.msgIndex[msg.Id]; ok {
+		if msgs := md.messages[loc.chat]; loc.idx < len(msgs) && msgs[loc.idx].Id == msg.Id {
+			msgs[loc.idx] = msg
 		}
 	}
+}
+
+// adds a new message to the end of its chat
+func (md *MessageDatabase) appendMsgLocked(msg Message) {
+	md.msgIndex[msg.Id] = msgLoc{chat: msg.ChatId, idx: len(md.messages[msg.ChatId])}
+	md.messages[msg.ChatId] = append(md.messages[msg.ChatId], msg)
+}
+
+// re-records the positions of a chat's messages after it was reordered
+func (md *MessageDatabase) indexChatLocked(chat string) {
+	for i, m := range md.messages[chat] {
+		md.msgIndex[m.Id] = msgLoc{chat: chat, idx: i}
+	}
+}
+
+func (md *MessageDatabase) replaceMessageLocked(msg Message) {
+	md.setMsgLocked(msg)
 }
 
 func (md *MessageDatabase) updateChatFromMessageLocked(msg Message, markUnread bool) {
@@ -232,10 +270,6 @@ func (md *MessageDatabase) UpdateChatUnread(chatID string, unread int) {
 		}
 		msg.Unread = ok
 		msgs[idx] = msg
-		if stored, found := md.messagesById[msg.Id]; found {
-			stored.Unread = ok
-			md.messagesById[msg.Id] = stored
-		}
 	}
 	md.messages[chatID] = msgs
 
@@ -274,9 +308,6 @@ func (md *MessageDatabase) MarkChatRead(chatID string) []Message {
 			cleared = append(cleared, msg)
 			msg.Unread = false
 			msgs[idx] = msg
-			stored := md.messagesById[msg.Id]
-			stored.Unread = false
-			md.messagesById[msg.Id] = stored
 			md.markMsgDirty(msg.Id)
 		}
 	}
@@ -300,7 +331,7 @@ func (md *MessageDatabase) MarkChatReadUntil(chatID string, ids []string, ts uin
 	md.messageLock.Lock()
 	defer md.messageLock.Unlock()
 	for _, id := range ids {
-		if m, ok := md.messagesById[id]; ok && m.Timestamp > ts {
+		if m, ok := md.getMsgLocked(id); ok && m.Timestamp > ts {
 			ts = m.Timestamp
 		}
 	}
@@ -333,9 +364,6 @@ func (md *MessageDatabase) markReadUntilLocked(chatID string, ts uint64, listed 
 		}
 		msg.Unread = false
 		msgs[idx] = msg
-		stored := md.messagesById[msg.Id]
-		stored.Unread = false
-		md.messagesById[msg.Id] = stored
 		md.markMsgDirty(msg.Id)
 		changed = true
 	}
@@ -379,13 +407,12 @@ func (md *MessageDatabase) SetMessageStatus(ids []string, status MessageStatus) 
 	chats := []string{}
 	seen := map[string]bool{}
 	for _, id := range ids {
-		msg, ok := md.messagesById[id]
+		msg, ok := md.getMsgLocked(id)
 		if !ok || msg.Status >= status {
 			continue
 		}
 		msg.Status = status
-		md.messagesById[id] = msg
-		md.replaceMessageLocked(msg)
+		md.setMsgLocked(msg)
 		md.markMsgDirty(id)
 		if !seen[msg.ChatId] {
 			seen[msg.ChatId] = true
@@ -400,15 +427,14 @@ func (md *MessageDatabase) MarkMessageRevoked(messageID string) bool {
 	md.messageLock.Lock()
 	defer md.messageLock.Unlock()
 
-	msg, ok := md.messagesById[messageID]
+	msg, ok := md.getMsgLocked(messageID)
 	if !ok {
 		return false
 	}
 	msg.Text = "[message revoked]"
-	msg.RawMessage = nil
+	msg.RawData = []byte{} // cleared, also on disk
 	msg.Kind = MessageKindUnknown
-	md.messagesById[messageID] = msg
-	md.replaceMessageLocked(msg)
+	md.setMsgLocked(msg)
 	md.markMsgDirty(messageID)
 	return true
 }
@@ -509,8 +535,7 @@ func (md *MessageDatabase) GetMessages(chatID string) []Message {
 func (md *MessageDatabase) GetMessage(id string) (Message, bool) {
 	md.messageLock.RLock()
 	defer md.messageLock.RUnlock()
-	msg, ok := md.messagesById[id]
-	return msg, ok
+	return md.getMsgLocked(id)
 }
 
 // GetOldestMessage returns the oldest stored message in a chat.
@@ -692,7 +717,6 @@ func (md *MessageDatabase) RefreshContactNames(ids ...string) bool {
 				continue
 			}
 			msgs[idx] = msg
-			md.messagesById[msg.Id] = msg
 			md.markMsgDirty(msg.Id)
 			changed = true
 		}

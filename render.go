@@ -632,7 +632,7 @@ func bareID(s string) string {
 // counts up. Audio files get a ♪ line with their name above.
 func audioBody(msg *messages.Message, width int) string {
 	t := config.T
-	a := msg.RawMessage.GetAudioMessage()
+	a := msg.Proto().GetAudioMessage()
 	dur := float64(a.GetSeconds())
 	pos, playing := audioPosition(msg.Id)
 	tail := ""
