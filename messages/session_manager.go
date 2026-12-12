@@ -1143,10 +1143,7 @@ func (sm *SessionManager) sendReply(chatID, quotedID, text string) {
 	newMsg.QuotedId, newMsg.QuotedSender, newMsg.QuotedText = quotedID, participant, quoted.Text
 	newMsg.QuotedName = "You"
 	if !quoted.FromMe {
-		newMsg.QuotedName = quoted.ContactShort
-		if newMsg.QuotedName == "" {
-			newMsg.QuotedName = quoted.ContactName
-		}
+		newMsg.QuotedName = quoted.DisplayName()
 	}
 	if fromStatus {
 		newMsg.QuotedName = "status"
@@ -1389,31 +1386,32 @@ func (eh *eventHandler) handleLiveMessage(evt *events.Message) {
 			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(msg.ChatId))
 		}
 	} else if markUnread && msg.ChatId != STATUSSUFFIX && msg.Timestamp > uint64(time.Now().Unix()-30) {
-		if err := notify(msg.ContactShort, msg.Text); err != nil {
+		if err := notify(msg.DisplayName(), msg.Text); err != nil {
 			eh.sm.uiHandler.PrintError(err)
 		}
 	}
 	eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
 }
 
-// receipts move your messages to delivered / read; a "read-self" receipt
-// means you read the chat on another device, so its unread count is cleared
+// receipts move your messages to delivered / read. A read or played receipt
+// from yourself means you read the chat on another device (your phone):
+// "read" when your read receipts are on, "read-self" when they are off
 func (eh *eventHandler) handleReceipt(evt *events.Receipt) {
 	var status MessageStatus
 	switch evt.Type {
 	case types.ReceiptTypeDelivered:
 		status = StatusDelivered
-	case types.ReceiptTypeRead:
-		status = StatusRead
-	case types.ReceiptTypePlayed:
-		status = StatusPlayed
-	case types.ReceiptTypeReadSelf, types.ReceiptTypePlayedSelf:
-		chat := eh.sm.canonical(evt.Chat).String()
-		eh.sm.db.MarkChatRead(chat)
-		eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
-		if chat == eh.sm.receiver() {
-			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(chat))
+	case types.ReceiptTypeRead, types.ReceiptTypePlayed:
+		if evt.IsFromMe {
+			eh.readElsewhere(evt)
+			return
 		}
+		status = StatusRead
+		if evt.Type == types.ReceiptTypePlayed {
+			status = StatusPlayed
+		}
+	case types.ReceiptTypeReadSelf, types.ReceiptTypePlayedSelf:
+		eh.readElsewhere(evt)
 		return
 	default:
 		return
@@ -1427,6 +1425,27 @@ func (eh *eventHandler) handleReceipt(evt *events.Receipt) {
 		if chat == current {
 			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(chat))
 		}
+	}
+}
+
+// you read a chat on another device: its messages up to then are read
+func (eh *eventHandler) readElsewhere(evt *events.Receipt) {
+	chat := eh.sm.canonical(evt.Chat).String()
+	debugLog("read elsewhere: chat=%s type=%s ids=%d t=%s", chat, evt.Type, len(evt.MessageIDs), evt.Timestamp.Format(time.RFC3339))
+	if chat == STATUSSUFFIX {
+		eh.sm.db.MarkChatRead(chat)
+	} else {
+		ids := make([]string, len(evt.MessageIDs))
+		for i, id := range evt.MessageIDs {
+			ids[i] = string(id)
+		}
+		if !eh.sm.db.MarkChatReadUntil(chat, ids, uint64(evt.Timestamp.Unix())) {
+			return
+		}
+	}
+	eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
+	if chat == eh.sm.receiver() {
+		eh.sm.uiHandler.NewScreen(eh.sm.getMessages(chat))
 	}
 }
 
@@ -1608,7 +1627,7 @@ func quotedText(q *waProto.Message) string {
 	return ""
 }
 
-// "You" for your own account, else the contact's short name
+// "You" for your own account, else the contact's name as the chat list shows it
 func (sm *SessionManager) displayName(jidStr string) string {
 	if jidStr == "" {
 		return ""
@@ -1622,7 +1641,7 @@ func (sm *SessionManager) displayName(jidStr string) string {
 			return "You"
 		}
 	}
-	return sm.eventHandler.getContactShort(jid)
+	return sm.eventHandler.getContactName(jid)
 }
 
 func (eh *eventHandler) messageFromInfoBase(info types.MessageInfo, raw *waProto.Message) (Message, bool) {

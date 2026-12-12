@@ -128,11 +128,9 @@ func updateInputMeta() {
 		return
 	}
 	if replyTo != nil {
-		name := clean(replyTo.ContactShort)
+		name := senderName(replyTo)
 		if replyTo.FromMe {
 			name = "yourself"
-		} else if !hasLetter(name) {
-			name = clean(replyTo.ContactName)
 		}
 		quote := clean(strings.Join(strings.Fields(stripMediaPrefix(replyTo.Text)), " "))
 		inputMeta.SetText(fg(t.Accent) + "↪ [-]" + fg(t.Muted) + "replying to [-]" +

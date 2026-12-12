@@ -24,6 +24,10 @@ type MessageDatabase struct {
 
 	// reactions that arrived before the message they react to
 	pendingReactions map[string]map[string]string
+
+	// chat -> time up to which you read it on another device; messages up to
+	// then that arrive later (replayed on reconnect) are not unread
+	readUntil map[string]uint64
 }
 
 // Init initializes the message database.
@@ -32,6 +36,7 @@ func (md *MessageDatabase) Init() {
 	md.messagesById = make(map[string]Message)
 	md.chats = make(map[string]Chat)
 	md.contacts = make(map[string]Contact)
+	md.readUntil = make(map[string]uint64)
 }
 
 // AddMessage stores a message and updates related chat state.
@@ -39,6 +44,9 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 	md.messageLock.Lock()
 	defer md.messageLock.Unlock()
 
+	if markUnread && msg.Timestamp <= md.readUntil[msg.ChatId] {
+		markUnread = false
+	}
 	if existing, ok := md.messagesById[msg.Id]; ok {
 		// Keep the first version, but upgrade metadata if the newer message has richer data.
 		if existing.RawMessage == nil && msg.RawMessage != nil {
@@ -283,6 +291,58 @@ func (md *MessageDatabase) MarkChatRead(chatID string) []Message {
 	md.chatLock.Unlock()
 
 	return cleared
+}
+
+// MarkChatReadUntil records that you read chatID on another device: the
+// messages ids and everything up to ts (or the newest of ids, if later) are
+// read; messages after that stay unread. It reports whether anything changed.
+func (md *MessageDatabase) MarkChatReadUntil(chatID string, ids []string, ts uint64) bool {
+	md.messageLock.Lock()
+	defer md.messageLock.Unlock()
+	for _, id := range ids {
+		if m, ok := md.messagesById[id]; ok && m.Timestamp > ts {
+			ts = m.Timestamp
+		}
+	}
+	if md.readUntil == nil {
+		md.readUntil = make(map[string]uint64)
+	}
+	if ts > md.readUntil[chatID] {
+		md.readUntil[chatID] = ts
+	}
+	listed := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		listed[id] = true
+	}
+	changed := false
+	left := 0
+	msgs := md.messages[chatID]
+	for idx, msg := range msgs {
+		if !msg.Unread {
+			continue
+		}
+		if msg.Timestamp > ts && !listed[msg.Id] {
+			left++
+			continue
+		}
+		msg.Unread = false
+		msgs[idx] = msg
+		stored := md.messagesById[msg.Id]
+		stored.Unread = false
+		md.messagesById[msg.Id] = stored
+		md.markMsgDirty(msg.Id)
+		changed = true
+	}
+
+	md.chatLock.Lock()
+	if chat, ok := md.chats[chatID]; ok && chat.Unread != left {
+		chat.Unread = left
+		md.chats[chatID] = chat
+		md.markChatDirty(chatID)
+		changed = true
+	}
+	md.chatLock.Unlock()
+	return changed
 }
 
 // MarkChatUnread gives a chat marked unread on another device a badge (the
@@ -601,15 +661,22 @@ func (md *MessageDatabase) RefreshContactNames(ids ...string) bool {
 	changed := false
 	for chatID, msgs := range md.messages {
 		for idx, msg := range msgs {
-			c, ok := contacts[msg.ContactId]
-			if !ok || msg.FromMe {
+			dirty := false
+			// the name on a quote follows the quoted person's name too
+			if q, ok := contacts[msg.QuotedSender]; ok && msg.QuotedName != "You" && msg.QuotedName != contactName(q) {
+				msg.QuotedName = contactName(q)
+				dirty = true
+			}
+			if c, ok := contacts[msg.ContactId]; ok && !msg.FromMe {
+				name, short := contactName(c), contactShort(c)
+				if msg.ContactName != name || msg.ContactShort != short {
+					msg.ContactName, msg.ContactShort = name, short
+					dirty = true
+				}
+			}
+			if !dirty {
 				continue
 			}
-			name, short := contactName(c), contactShort(c)
-			if msg.ContactName == name && msg.ContactShort == short {
-				continue
-			}
-			msg.ContactName, msg.ContactShort = name, short
 			msgs[idx] = msg
 			md.messagesById[msg.Id] = msg
 			md.markMsgDirty(msg.Id)
@@ -691,7 +758,18 @@ func (md *MessageDatabase) SetChatCommunity(id string, isCommunity bool, parent 
 // statuses disappear after a day
 const StatusLifetime = 24 * time.Hour
 
+// the name to show for a message's sender: the one the chat list uses
+// (from your address book), else their own push name
 func contactShortName(m Message) string {
+	return m.DisplayName()
+}
+
+// DisplayName is the sender's name as the chat list shows it: yours for them
+// from the address book, else their own push name
+func (m Message) DisplayName() string {
+	if m.ContactName != "" && !strings.Contains(m.ContactName, "@") {
+		return m.ContactName
+	}
 	if m.ContactShort != "" && !strings.Contains(m.ContactShort, "@") {
 		return m.ContactShort
 	}

@@ -42,3 +42,14 @@ func TestRenderOwnMessageReceiptsOffByDefault(t *testing.T) {
 		t.Fatalf("expected circle receipt glyph when receipts=circles, got:\n%s", withReceipts)
 	}
 }
+
+func TestSenderNameMatchesChatList(t *testing.T) {
+	msg := messages.Message{ContactName: "Ana (work)", ContactShort: "ana"}
+	if senderName(&msg) != "Ana (work)" {
+		t.Fatalf("got %q", senderName(&msg))
+	}
+	msg = messages.Message{ContactName: "~", ContactShort: "ana"}
+	if senderName(&msg) != "ana" {
+		t.Fatalf("no saved name: got %q", senderName(&msg))
+	}
+}

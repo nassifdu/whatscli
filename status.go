@@ -175,12 +175,13 @@ func statusCard(m *messages.Message, max int) []string {
 	return append(lines, row(""))
 }
 
-// the name shown above someone's message: their own (push) name, else your
-// name for them, else "~ number" like WhatsApp
+// the name shown above someone's message: the same name the chat list
+// uses (yours for them from the address book), else their own (push) name,
+// else "~ number" like WhatsApp
 func senderName(msg *messages.Message) string {
-	name := clean(msg.ContactShort)
-	if !hasLetter(name) {
-		name = clean(msg.ContactName)
+	name := clean(msg.ContactName)
+	if !hasLetter(name) || strings.Contains(name, "@") {
+		name = clean(msg.ContactShort)
 	}
 	if !hasLetter(name) || strings.Contains(name, "@") {
 		name = "~ " + bareID(clean(msg.ContactShort))
