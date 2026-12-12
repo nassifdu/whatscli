@@ -23,7 +23,8 @@ import (
 	"github.com/zyedidia/clipboard"
 )
 
-var VERSION string = "v1.1.6"
+// set at build time: -ldflags "-X main.VERSION=v1.2.0"
+var VERSION string = "dev"
 
 var sndTxt string = ""
 var currentReceiver messages.Chat = messages.Chat{}
@@ -285,6 +286,16 @@ func requestDraw() {
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--version", "-v", "version":
+			fmt.Println("whatscli", VERSION)
+			return
+		case "--help", "-h", "help":
+			fmt.Println("whatscli " + VERSION + ": WhatsApp in the terminal. Run it without arguments, then type /help.")
+			return
+		}
+	}
 	config.InitConfig()
 	applyTheme()
 	defer func() {
@@ -957,7 +968,7 @@ func PrintHelp() {
 		{keyLabel(k.NextTab), "next tab (Contacts, Groups, Channels, Status)"},
 		{"1-4, ← →", "switch tabs from the chat list"},
 		{"enter", "send"},
-		{"option+enter, ctrl+j", "new line"},
+		{newLineKeys(), "new line"},
 		{"↑ ↓", "move in the input"},
 		{"shift+↑ ↓, pgup/pgdn", "scroll the chat"},
 		{keyLabel(k.CommandBacklog), "load older messages"},
@@ -986,7 +997,7 @@ func PrintHelp() {
 			{"double-click", "open attachment, play/stop audio"},
 			{"click a waveform", "play from there"},
 			{"wheel", "scroll"},
-			{"option+drag", "select text"},
+			{selectKey() + "+drag", "select text"},
 		}))
 	}
 	out("\n  " + fg(config.T.Accent) + cmd + "commands[-]" + fg(config.T.Muted) + " all commands  ·  " + fg(config.T.Accent) + "[-]" + fg(config.T.Accent) + cmd + "themes[-]" + fg(config.T.Muted) + " " + config.T.Name + "[-]\n")
@@ -1027,7 +1038,7 @@ func PrintCommands() {
 		{c + "receipts <name>", strings.Join(config.ReceiptStyleNames(), ", ")},
 		{c + "stickers", "draw stickers in the chat, or just label them"},
 		{c + "images", "draw image previews in the chat, or just label them"},
-		{c + "mouse", "toggle mouse (option+drag selects text while it is on)"},
+		{c + "mouse", "toggle mouse (" + selectKey() + "+drag selects text while it is on)"},
 	}))
 	out("\n" + fg(config.T.Muted) + "  " + keyLabel(k.Copyuser) + " copies a user id, " + keyLabel(k.Pasteuser) + " pastes it[-]\n")
 }
@@ -1619,4 +1630,24 @@ func (u UiHandler) SetStatus(status messages.SessionStatus) {
 func (u UiHandler) GetWriter() io.Writer {
 	endCallout() // raw output (the QR code) follows
 	return textView
+}
+
+// the modifier that makes the terminal select text despite the mouse capture
+func selectKey() string {
+	if runtime.GOOS == "darwin" {
+		return "option"
+	}
+	return "shift"
+}
+
+// keys that add a new line in the input (Alt+Enter is fullscreen in
+// Windows Terminal)
+func newLineKeys() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "option+enter, ctrl+j"
+	case "windows":
+		return "ctrl+j"
+	}
+	return "alt+enter, ctrl+j"
 }

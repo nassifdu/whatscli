@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Installs (or updates) whatscli by building it from source.
+# Installs (or updates) whatscli on macOS or Linux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/nassifdu/whatscli/miasma-and-fixes/install.sh | bash
 #
-# Run from a checkout (./install.sh) it builds that checkout instead.
-# Settings, all optional:
+# It downloads the latest release build for your system. With no release
+# for it (or WHATSCLI_BUILD=1) it builds from source instead, which needs
+# git, Go and a C compiler. Run from a checkout (./install.sh) it builds that
+# checkout. Settings, all optional:
 #   BIN_DIR          where the binary goes (default ~/.local/bin)
+#   WHATSCLI_BUILD   1: always build from source
 #   WHATSCLI_SRC     where the source is kept (default ~/.local/share/whatscli/src)
-#   WHATSCLI_REPO    git URL to build from
+#   WHATSCLI_REPO    GitHub repository (default nassifdu/whatscli)
 #   WHATSCLI_BRANCH  branch to build
 set -euo pipefail
 
-REPO=${WHATSCLI_REPO:-https://github.com/nassifdu/whatscli.git}
+REPO=${WHATSCLI_REPO:-nassifdu/whatscli}
 BRANCH=${WHATSCLI_BRANCH:-miasma-and-fixes}
 SRC=${WHATSCLI_SRC:-$HOME/.local/share/whatscli/src}
 BIN_DIR=${BIN_DIR:-$HOME/.local/bin}
@@ -22,10 +25,73 @@ fail() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
 
 case "$(uname -s)" in
-  Darwin) os=mac ;;
-  Linux) os=linux ;;
-  *) fail "only macOS and Linux are supported by this script; build with 'go build' elsewhere" ;;
+  Darwin) os=mac asset_os=macos ;;
+  Linux) os=linux asset_os=linux ;;
+  *) fail "this script is for macOS and Linux; on Windows use install.ps1 (see the README)" ;;
 esac
+case "$(uname -m)" in
+  arm64 | aarch64) arch=arm64 ;;
+  x86_64 | amd64) arch=amd64 ;;
+  *) arch="" ;;
+esac
+
+# tells what else to do once whatscli is in place
+finish() {
+  say "Installed $("$BIN_DIR/whatscli" --version 2>/dev/null || echo whatscli) to $BIN_DIR/whatscli"
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *)
+      shell_rc="~/.profile"
+      case "${SHELL:-}" in
+        */zsh) shell_rc="~/.zshrc" ;;
+        */bash) shell_rc="~/.bashrc" ;;
+      esac
+      echo
+      echo "$BIN_DIR is not on your PATH. Add it with:"
+      echo "  echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> $shell_rc"
+      ;;
+  esac
+  # optional programs that make media work better
+  extras=()
+  has ffplay || has mpv || extras+=("ffmpeg or mpv: play voice notes and audio (with speed and seeking)")
+  has ffmpeg || extras+=("ffmpeg: draw stickers in the chat")
+  if [ ${#extras[@]} -gt 0 ]; then
+    echo
+    echo "Optional, not installed:"
+    for e in "${extras[@]}"; do echo "  - $e"; done
+    if [ "$os" = mac ]; then echo "  brew install ffmpeg"; fi
+  fi
+  echo
+  echo "Run 'whatscli' and scan the QR code with WhatsApp on your phone (Settings > Linked devices)."
+  echo "Run this script again to update."
+  exit 0
+}
+
+# a checkout of whatscli next to this script: build that
+here=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  if ! { [ -f "$here/go.mod" ] && grep -q '^module github.com/normen/whatscli' "$here/go.mod"; }; then
+    here=""
+  fi
+fi
+
+# the release build, when there is one for this system
+if [ -z "$here" ] && [ "${WHATSCLI_BUILD:-}" != 1 ] && [ -n "$arch" ]; then
+  url="https://github.com/$REPO/releases/latest/download/whatscli-$asset_os-$arch.tar.gz"
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  if curl -fsSL "$url" -o "$tmp/whatscli.tar.gz" 2>/dev/null; then
+    say "Downloaded the latest release"
+    tar -xzf "$tmp/whatscli.tar.gz" -C "$tmp"
+    mkdir -p "$BIN_DIR"
+    chmod +x "$tmp/whatscli"
+    # moved over the old one, not written into it: a running whatscli keeps its file
+    mv -f "$tmp/whatscli" "$BIN_DIR/whatscli"
+    finish
+  fi
+  say "No release build for $asset_os-$arch yet, building from source"
+fi
 
 hint() {
   case "$os:$1" in
@@ -53,12 +119,7 @@ if [ "$(printf '%s\n%s\n' "$GO_MIN" "$go_version" | sort -V | head -n1)" != "$GO
   fail "Go $go_version is too old, whatscli needs $GO_MIN or newer: $(hint go)"
 fi
 
-# a checkout of whatscli next to this script: build that
-here=""
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-fi
-if [ -n "$here" ] && [ -f "$here/go.mod" ] && grep -q '^module github.com/normen/whatscli' "$here/go.mod"; then
+if [ -n "$here" ]; then
   SRC=$here
   say "Building the checkout in $SRC"
 elif [ -d "$SRC/.git" ]; then
@@ -68,42 +129,16 @@ elif [ -d "$SRC/.git" ]; then
   git -C "$SRC" merge --quiet --ff-only "origin/$BRANCH" ||
     fail "$SRC has local changes that conflict; update it by hand or remove it"
 else
-  say "Downloading whatscli to $SRC"
+  say "Downloading the source to $SRC"
   mkdir -p "$(dirname "$SRC")"
-  git clone --quiet --depth 1 --branch "$BRANCH" "$REPO" "$SRC"
+  git clone --quiet --depth 1 --branch "$BRANCH" "https://github.com/$REPO.git" "$SRC"
 fi
 
 say "Building (the first build takes a minute or two)"
 mkdir -p "$BIN_DIR"
-# -s -w drop debug symbols: a third smaller
-(cd "$SRC" && CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" -o "$BIN_DIR/whatscli" .)
-say "Installed $BIN_DIR/whatscli"
-
-case ":$PATH:" in
-  *":$BIN_DIR:"*) ;;
-  *)
-    shell_rc="~/.profile"
-    case "${SHELL:-}" in
-      */zsh) shell_rc="~/.zshrc" ;;
-      */bash) shell_rc="~/.bashrc" ;;
-    esac
-    echo
-    echo "$BIN_DIR is not on your PATH. Add it with:"
-    echo "  echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> $shell_rc"
-    ;;
-esac
-
-# optional programs that make media work better
-extras=()
-has ffplay || has mpv || extras+=("ffmpeg or mpv: play voice notes and audio (with speed and seeking)")
-has ffmpeg || extras+=("ffmpeg: draw stickers in the chat")
-if [ ${#extras[@]} -gt 0 ]; then
-  echo
-  echo "Optional, not installed:"
-  for e in "${extras[@]}"; do echo "  - $e"; done
-  [ "$os" = mac ] && echo "  brew install ffmpeg"
-fi
-
-echo
-echo "Run 'whatscli' and scan the QR code with WhatsApp on your phone (Settings > Linked devices)."
-echo "Run this script again to update."
+version=$(git -C "$SRC" describe --tags --always 2>/dev/null || echo dev)
+# -s -w drop debug symbols: a third smaller. Built beside the old binary and
+# moved over it, so a running whatscli keeps its file.
+(cd "$SRC" && CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X main.VERSION=$version" -o "$BIN_DIR/.whatscli.new" .)
+mv -f "$BIN_DIR/.whatscli.new" "$BIN_DIR/whatscli"
+finish

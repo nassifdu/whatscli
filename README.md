@@ -6,25 +6,43 @@ This is a fork of [normen/whatscli](https://github.com/normen/whatscli), rebuilt
 
 ## Install
 
-On macOS or Linux:
+**macOS and Linux:**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nassifdu/whatscli/miasma-and-fixes/install.sh | bash
 ```
 
-The script downloads the source, builds it and puts `whatscli` in `~/.local/bin`. Run it again to update. It needs:
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/nassifdu/whatscli/miasma-and-fixes/install.ps1 | iex
+```
+
+Both download the latest [release](https://github.com/nassifdu/whatscli/releases) for your system: `~/.local/bin/whatscli` on macOS and Linux, `%LOCALAPPDATA%\Programs\whatscli` on Windows, added to your PATH. Run them again to update. `whatscli --version` shows what you have. You can also download a build from the releases page yourself.
+
+Optional, for media:
+
+- **ffmpeg** plays voice notes and audio (with speed and seeking) and draws stickers. `mpv` works for audio too. `brew install ffmpeg`, `sudo apt install ffmpeg`, or `winget install ffmpeg`.
+- **jp2a** for the `s` (show image) command; without it whatscli draws the image itself.
+
+### On Windows
+
+Use [Windows Terminal](https://aka.ms/terminal): the old console doesn't draw the interface properly. Windows Terminal keeps `ctrl+v` for its own paste, so pasting a copied contact id goes through the terminal. The Windows build is new and less tested than the others; please report what doesn't work. WSL works too, with the macOS/Linux line.
+
+### From source
+
+Without a release for your system (or with `WHATSCLI_BUILD=1`), `install.sh` builds from source, which needs:
 
 - **Go 1.26 or newer**: `brew install go`, or [go.dev/dl](https://go.dev/dl/)
 - **git and a C compiler** (for SQLite): on macOS `xcode-select --install`, on Debian/Ubuntu `sudo apt install git build-essential`
 
-Optional, for media:
-
-- **ffmpeg** plays voice notes and audio (with speed and seeking) and draws stickers. `mpv` works for audio too.
-- **jp2a** for the `s` (show image) command; without it whatscli draws the image itself.
-
 From a checkout, `./install.sh` builds that checkout, or build it yourself with `go build -ldflags "-s -w" -o ~/.local/bin/whatscli .`. The script also reads `BIN_DIR` (where the binary goes) and `WHATSCLI_SRC` (where the source is kept).
 
 The upstream Homebrew and AUR packages install the original whatscli, not this fork.
+
+### Releases
+
+`./release.sh v1.2.0` tags a version and pushes it; GitHub Actions then builds macOS (Apple Silicon and Intel), Linux (x86-64 and ARM) and Windows, and publishes the release. Running the Release workflow by hand only builds, to check that everything compiles.
 
 ## First run
 
@@ -45,7 +63,7 @@ Type `/help` for the keys and `/commands` for everything else.
 | `tab` / `shift+tab` | next / previous chat |
 | `ctrl+t` | next tab (`1`–`4` or `←` `→` while the chat list has focus) |
 | `enter` | send |
-| `option+enter`, `ctrl+j` | new line |
+| `ctrl+j` (`option+enter` on macOS, `alt+enter` on Linux) | new line |
 | `shift+↑` `↓`, `pgup` `pgdn` | scroll the chat |
 | `ctrl+w` | select a message |
 | `ctrl+e` | switch between the chat list and the input (`enter` or `esc` in the list also go back to typing) |
@@ -71,7 +89,7 @@ With a message selected (`ctrl+w`, then `↑` `↓` or `j` `k`):
 
 ### Mouse
 
-Click a tab or a chat to open it, click a message to select it, double-click to open an attachment or play audio, and scroll with the wheel. Click anywhere on a voice note's waveform to play from there. Hold Option (macOS) or Shift to select text with the terminal. `/mouse` turns the mouse off.
+Click a tab or a chat to open it, click a message to select it, double-click to open an attachment or play audio, and scroll with the wheel. Click anywhere on a voice note's waveform to play from there. Hold Option (macOS) or Shift (Windows, Linux) to select text with the terminal. `/mouse` turns the mouse off.
 
 ### Voice notes
 
@@ -99,6 +117,7 @@ Settings live in `whatscli.config`:
 
 - macOS: `~/Library/Application Support/whatscli/whatscli.config`
 - Linux: `~/.config/whatscli/whatscli.config`
+- Windows: `%LOCALAPPDATA%\whatscli\whatscli.config`
 
 `/help` shows the path. Some settings worth knowing:
 
