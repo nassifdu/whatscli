@@ -1,7 +1,8 @@
 package messages
 
 import (
-	"fmt"
+	"github.com/normen/whatscli/config"
+	"github.com/rivo/tview"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,9 @@ type MessageDatabase struct {
 	messageLock sync.RWMutex
 
 	persist *persister
+
+	// reactions that arrived before the message they react to
+	pendingReactions map[string]map[string]string
 }
 
 // Init initializes the message database.
@@ -55,24 +59,76 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 		if msg.Status > existing.Status {
 			existing.Status = msg.Status
 		}
+		if len(existing.Reactions) == 0 && len(msg.Reactions) > 0 {
+			existing.Reactions = msg.Reactions
+		}
 		if existing.QuotedId == "" && msg.QuotedId != "" {
 			existing.QuotedId, existing.QuotedSender = msg.QuotedId, msg.QuotedSender
 			existing.QuotedName, existing.QuotedText = msg.QuotedName, msg.QuotedText
 		}
+		// a message delivered twice (reconnects, retries) only counts once
+		countIt := markUnread && !existing.Unread
 		existing.Unread = existing.Unread || markUnread
 		md.messagesById[msg.Id] = existing
 		md.replaceMessageLocked(existing)
 		md.markMsgDirty(msg.Id)
-		md.updateChatFromMessageLocked(existing, markUnread)
+		md.updateChatFromMessageLocked(existing, countIt)
 		return false
 	}
 
 	msg.Unread = markUnread
+	if pending, ok := md.pendingReactions[msg.Id]; ok {
+		if msg.Reactions == nil {
+			msg.Reactions = map[string]string{}
+		}
+		for who, emoji := range pending {
+			msg.Reactions[who] = emoji
+		}
+		delete(md.pendingReactions, msg.Id)
+	}
 	md.messagesById[msg.Id] = msg
 	md.messages[msg.ChatId] = append(md.messages[msg.ChatId], msg)
 	md.markMsgDirty(msg.Id)
 	md.updateChatFromMessageLocked(msg, markUnread)
 	return true
+}
+
+// SetReaction records (or, with an empty emoji, removes) who's reaction to a
+// message. It returns the message's chat, or "" when the message is not
+// stored yet (the reaction is then applied when it arrives).
+func (md *MessageDatabase) SetReaction(targetID, who, emoji string) string {
+	md.messageLock.Lock()
+	defer md.messageLock.Unlock()
+	msg, ok := md.messagesById[targetID]
+	if !ok {
+		if md.pendingReactions == nil {
+			md.pendingReactions = map[string]map[string]string{}
+		}
+		if md.pendingReactions[targetID] == nil {
+			md.pendingReactions[targetID] = map[string]string{}
+		}
+		if emoji == "" {
+			delete(md.pendingReactions[targetID], who)
+		} else {
+			md.pendingReactions[targetID][who] = emoji
+		}
+		return ""
+	}
+	// copy: the old map may be shared with messages handed to the UI
+	r := make(map[string]string, len(msg.Reactions)+1)
+	for k, v := range msg.Reactions {
+		r[k] = v
+	}
+	if emoji == "" {
+		delete(r, who)
+	} else {
+		r[who] = emoji
+	}
+	msg.Reactions = r
+	md.messagesById[targetID] = msg
+	md.replaceMessageLocked(msg)
+	md.markMsgDirty(targetID)
+	return msg.ChatId
 }
 
 func (md *MessageDatabase) replaceMessageLocked(msg Message) {
@@ -95,10 +151,11 @@ func (md *MessageDatabase) updateChatFromMessageLocked(msg Message, markUnread b
 		chat = Chat{
 			Id:      msg.ChatId,
 			IsGroup: strings.Contains(msg.ChatId, GROUPSUFFIX),
-			Name:    msg.ContactName,
 		}
 	}
-	if chat.Name == "" {
+	// only a one-to-one chat is named after its sender (not a group, the
+	// status feed or a channel)
+	if chat.Name == "" && personChat(msg.ChatId) {
 		chat.Name = msg.ContactName
 	}
 	if int64(msg.Timestamp) > chat.LastMessage {
@@ -138,6 +195,10 @@ func (md *MessageDatabase) AddChat(chat Chat) {
 		}
 		if chat.Unread < existing.Unread {
 			chat.Unread = existing.Unread
+		}
+		if !chat.IsCommunity && chat.Parent == "" {
+			// only the group list knows these; other sources leave them out
+			chat.IsCommunity, chat.Parent = existing.IsCommunity, existing.Parent
 		}
 	}
 	md.chats[chat.Id] = chat
@@ -224,6 +285,18 @@ func (md *MessageDatabase) MarkChatRead(chatID string) []Message {
 	return cleared
 }
 
+// MarkChatUnread gives a chat marked unread on another device a badge (the
+// phone shows a dot with no count; here it counts as 1)
+func (md *MessageDatabase) MarkChatUnread(chatID string) {
+	md.chatLock.Lock()
+	defer md.chatLock.Unlock()
+	if chat, ok := md.chats[chatID]; ok && chat.Unread == 0 {
+		chat.Unread = 1
+		md.chats[chatID] = chat
+		md.markChatDirty(chatID)
+	}
+}
+
 // SetMessageStatus raises the delivery status of the given messages (it never
 // goes back, e.g. from read to delivered) and returns the chats touched.
 func (md *MessageDatabase) SetMessageStatus(ids []string, status MessageStatus) []string {
@@ -299,8 +372,27 @@ func (md *MessageDatabase) GetChatIds() []Chat {
 	md.chatLock.RLock()
 	defer md.chatLock.RUnlock()
 
+	// unseen statuses from the last day: who has one, and how many
+	withStatus := map[string]bool{}
+	var statusFrom []string
+	statusNew := 0
+	cutoff := uint64(time.Now().Add(-StatusLifetime).Unix())
+	for _, m := range md.messages[STATUSSUFFIX] {
+		if m.Unread && !m.FromMe && m.Timestamp > cutoff {
+			statusNew++
+			if !withStatus[m.ContactId] {
+				withStatus[m.ContactId] = true
+				statusFrom = append(statusFrom, contactShortName(m))
+			}
+		}
+	}
+
 	allChats := make([]Chat, 0, len(md.chats))
 	for _, chat := range md.chats {
+		chat.HasStatus = withStatus[chat.Id]
+		if chat.Id == STATUSSUFFIX {
+			chat.Unread, chat.StatusFrom = statusNew, statusFrom
+		}
 		var last *Message
 		msgs := md.messages[chat.Id]
 		for i := range msgs {
@@ -383,26 +475,52 @@ func (md *MessageDatabase) GetMessageInfo(id string) string {
 		kind = string(MessageKindUnknown)
 	}
 
-	info := fmt.Sprintf(
-		"ID: %s\nType: %s\nFrom: %s (%s) %s\nTime: %s\nChat: %s",
-		msg.Id,
-		kind,
-		name,
-		short,
-		direction,
-		time.Unix(int64(msg.Timestamp), 0).Format(time.RFC1123),
-		msg.ChatId,
-	)
+	rows := [][2]string{
+		{"type", kind},
+		{"from", fromLine(name, short, direction)},
+		{"time", time.Unix(int64(msg.Timestamp), 0).Format("Mon 2 Jan 2006, 15:04:05")},
+	}
 	if msg.FileName != "" {
-		info += "\nFile: " + msg.FileName
+		rows = append(rows, [2]string{"file", msg.FileName})
 	}
 	if msg.MimeType != "" {
-		info += "\nMIME: " + msg.MimeType
+		rows = append(rows, [2]string{"mime", msg.MimeType})
 	}
+	if len(msg.Reactions) > 0 {
+		var rs []string
+		for who, emoji := range msg.Reactions {
+			n := "you"
+			if who != "me" {
+				n = md.GetIdShort(who)
+			}
+			rs = append(rs, emoji+" "+n)
+		}
+		sort.Strings(rs)
+		rows = append(rows, [2]string{"reactions", strings.Join(rs, ", ")})
+	}
+	rows = append(rows, [2]string{"chat", msg.ChatId})
 	if msg.SenderId != "" {
-		info += "\nSender: " + msg.SenderId
+		rows = append(rows, [2]string{"sender", msg.SenderId})
 	}
-	return info
+	rows = append(rows, [2]string{"id", msg.Id})
+	// "key   value" lines, keys in the accent colour and aligned
+	var b strings.Builder
+	b.WriteString("[" + config.Tag(config.T.Fg) + "::b]message info[::B][-]\n")
+	for i, r := range rows {
+		b.WriteString("[" + config.Tag(config.T.Accent) + "]" + r[0] + "[-]" + strings.Repeat(" ", 11-len(r[0])) +
+			tview.Escape(r[1]))
+		if i < len(rows)-1 {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+func fromLine(name, short, direction string) string {
+	if short == "" || short == name {
+		return strings.TrimSpace(name + " " + direction)
+	}
+	return name + " (" + short + ") " + direction
 }
 
 // GetIdName resolves a contact or chat ID to a display name.
@@ -459,4 +577,123 @@ func (md *MessageDatabase) GetIdShort(id string) string {
 	}
 
 	return strings.TrimSuffix(strings.TrimSuffix(id, CONTACTSUFFIX), GROUPSUFFIX)
+}
+
+// RefreshContactNames copies the current contact names onto the chats and
+// stored messages that still carry an older name (renames, new push names).
+// With ids it only looks at those contacts. It returns whether anything
+// changed.
+func (md *MessageDatabase) RefreshContactNames(ids ...string) bool {
+	md.messageLock.Lock()
+	defer md.messageLock.Unlock()
+	md.contactLock.RLock()
+	contacts := md.contacts
+	if len(ids) > 0 {
+		contacts = make(map[string]Contact, len(ids))
+		for _, id := range ids {
+			if c, ok := md.contacts[id]; ok {
+				contacts[id] = c
+			}
+		}
+	}
+	md.contactLock.RUnlock()
+
+	changed := false
+	for chatID, msgs := range md.messages {
+		for idx, msg := range msgs {
+			c, ok := contacts[msg.ContactId]
+			if !ok || msg.FromMe {
+				continue
+			}
+			name, short := contactName(c), contactShort(c)
+			if msg.ContactName == name && msg.ContactShort == short {
+				continue
+			}
+			msg.ContactName, msg.ContactShort = name, short
+			msgs[idx] = msg
+			md.messagesById[msg.Id] = msg
+			md.markMsgDirty(msg.Id)
+			changed = true
+		}
+		md.messages[chatID] = msgs
+	}
+
+	md.chatLock.Lock()
+	for id, c := range contacts {
+		chat, ok := md.chats[id]
+		bare := strings.SplitN(id, "@", 2)[0]
+		if !ok || chat.IsGroup || c.Name == "" || c.Name == bare || chat.Name == c.Name {
+			continue
+		}
+		chat.Name = c.Name
+		md.chats[id] = chat
+		md.markChatDirty(id)
+		changed = true
+	}
+	md.chatLock.Unlock()
+	return changed
+}
+
+// SetChatName renames a chat (a group's subject changing)
+func (md *MessageDatabase) SetChatName(id, name string) bool {
+	md.chatLock.Lock()
+	defer md.chatLock.Unlock()
+	chat, ok := md.chats[id]
+	if !ok || name == "" || chat.Name == name {
+		return false
+	}
+	chat.Name = name
+	md.chats[id] = chat
+	md.markChatDirty(id)
+	return true
+}
+
+// SetContact stores a contact as given (unlike AddContact, which keeps old
+// names when the new ones are empty)
+func (md *MessageDatabase) SetContact(contact Contact) {
+	md.contactLock.Lock()
+	defer md.contactLock.Unlock()
+	md.contacts[contact.Id] = contact
+}
+
+func contactName(c Contact) string {
+	if c.Name != "" {
+		return c.Name
+	}
+	return c.Short
+}
+
+func contactShort(c Contact) string {
+	if c.Short != "" {
+		return c.Short
+	}
+	return c.Name
+}
+
+func personChat(id string) bool {
+	return strings.HasSuffix(id, CONTACTSUFFIX) || strings.HasSuffix(id, "@lid")
+}
+
+// SetChatCommunity records whether a group is a community, or which one it
+// belongs to (the group list is the only source, so this overwrites)
+func (md *MessageDatabase) SetChatCommunity(id string, isCommunity bool, parent string) {
+	md.chatLock.Lock()
+	defer md.chatLock.Unlock()
+	chat, ok := md.chats[id]
+	if !ok || (chat.IsCommunity == isCommunity && chat.Parent == parent) {
+		return
+	}
+	chat.IsCommunity, chat.Parent = isCommunity, parent
+	md.chats[id] = chat
+	md.markChatDirty(id)
+}
+
+// statuses disappear after a day
+const StatusLifetime = 24 * time.Hour
+
+func contactShortName(m Message) string {
+	if m.ContactShort != "" && !strings.Contains(m.ContactShort, "@") {
+		return m.ContactShort
+	}
+	return m.ContactName
 }

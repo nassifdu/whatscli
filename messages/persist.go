@@ -2,6 +2,7 @@ package messages
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sync"
@@ -51,6 +52,7 @@ type persister struct {
 	lock       sync.Mutex
 	dirtyMsgs  map[string]struct{}
 	dirtyChats map[string]struct{}
+	deadChats  map[string]struct{}
 	stop       chan struct{}
 	done       chan struct{}
 }
@@ -69,8 +71,11 @@ func (md *MessageDatabase) OpenFile(path string) error {
 	}
 	// columns added after the first release of the store; errors mean the
 	// column is already there
-	for _, col := range []string{"status INTEGER", "quoted_id TEXT", "quoted_sender TEXT", "quoted_name TEXT", "quoted_text TEXT"} {
+	for _, col := range []string{"status INTEGER", "quoted_id TEXT", "quoted_sender TEXT", "quoted_name TEXT", "quoted_text TEXT", "reactions TEXT"} {
 		db.Exec("ALTER TABLE messages ADD COLUMN " + col)
+	}
+	for _, col := range []string{"community INTEGER", "parent TEXT"} {
+		db.Exec("ALTER TABLE chats ADD COLUMN " + col)
 	}
 	os.Chmod(path, 0600)
 	if err = md.loadFrom(db); err != nil {
@@ -81,6 +86,7 @@ func (md *MessageDatabase) OpenFile(path string) error {
 		db:         db,
 		dirtyMsgs:  make(map[string]struct{}),
 		dirtyChats: make(map[string]struct{}),
+		deadChats:  make(map[string]struct{}),
 		stop:       make(chan struct{}),
 		done:       make(chan struct{}),
 	}
@@ -89,16 +95,19 @@ func (md *MessageDatabase) OpenFile(path string) error {
 }
 
 func (md *MessageDatabase) loadFrom(db *sql.DB) error {
-	rows, err := db.Query(`SELECT id, is_group, name, unread, last_message FROM chats`)
+	rows, err := db.Query(`SELECT id, is_group, name, unread, last_message, COALESCE(community, 0), COALESCE(parent, '') FROM chats`)
 	if err != nil {
 		return err
 	}
 	md.chatLock.Lock()
 	for rows.Next() {
 		var c Chat
-		var isGroup int
-		if err := rows.Scan(&c.Id, &isGroup, &c.Name, &c.Unread, &c.LastMessage); err == nil {
-			c.IsGroup = isGroup != 0
+		var isGroup, community int
+		if err := rows.Scan(&c.Id, &isGroup, &c.Name, &c.Unread, &c.LastMessage, &community, &c.Parent); err == nil {
+			c.IsGroup, c.IsCommunity = isGroup != 0, community != 0
+			if c.Id == STATUSSUFFIX {
+				c.Name = "" // older versions named it after a contact
+			}
 			md.chats[c.Id] = c
 		}
 	}
@@ -108,7 +117,7 @@ func (md *MessageDatabase) loadFrom(db *sql.DB) error {
 	rows, err = db.Query(`SELECT id, chat_id, sender_id, contact_id, contact_name, contact_short, ts,
 		from_me, forwarded, text, kind, mime, file_name, unread, raw, COALESCE(status, 0),
 		COALESCE(quoted_id, ''), COALESCE(quoted_sender, ''), COALESCE(quoted_name, ''),
-		COALESCE(quoted_text, '') FROM messages ORDER BY ts`)
+		COALESCE(quoted_text, ''), COALESCE(reactions, '') FROM messages ORDER BY ts`)
 	if err != nil {
 		return err
 	}
@@ -120,13 +129,17 @@ func (md *MessageDatabase) loadFrom(db *sql.DB) error {
 		var fromMe, forwarded, unread int
 		var kind string
 		var raw []byte
+		var reactions string
 		if err := rows.Scan(&m.Id, &m.ChatId, &m.SenderId, &m.ContactId, &m.ContactName, &m.ContactShort,
 			&m.Timestamp, &fromMe, &forwarded, &m.Text, &kind, &m.MimeType, &m.FileName, &unread, &raw,
-			&m.Status, &m.QuotedId, &m.QuotedSender, &m.QuotedName, &m.QuotedText); err != nil {
+			&m.Status, &m.QuotedId, &m.QuotedSender, &m.QuotedName, &m.QuotedText, &reactions); err != nil {
 			continue
 		}
 		m.FromMe, m.Forwarded, m.Unread = fromMe != 0, forwarded != 0, unread != 0
 		m.Kind = MessageKind(kind)
+		if reactions != "" {
+			json.Unmarshal([]byte(reactions), &m.Reactions)
+		}
 		if len(raw) > 0 {
 			pm := &waProto.Message{}
 			if proto.Unmarshal(raw, pm) == nil {
@@ -139,7 +152,47 @@ func (md *MessageDatabase) loadFrom(db *sql.DB) error {
 		md.messagesById[m.Id] = m
 		md.messages[m.ChatId] = append(md.messages[m.ChatId], m)
 	}
+	md.fixUnreadCountsLocked()
 	return rows.Err()
+}
+
+// older versions counted a message delivered twice twice; a badge is the
+// number of unread messages (a chat marked unread with none flagged keeps
+// its 1)
+func (md *MessageDatabase) fixUnreadCountsLocked() {
+	md.chatLock.Lock()
+	defer md.chatLock.Unlock()
+	for id, chat := range md.chats {
+		n := 0
+		for _, m := range md.messages[id] {
+			if m.Unread {
+				n++
+			}
+		}
+		if n > 0 && chat.Unread != n {
+			chat.Unread = n
+			md.chats[id] = chat
+			md.markChatDirty(id)
+		}
+	}
+}
+
+func reactionsJSON(r map[string]string) string {
+	if len(r) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(r)
+	return string(b)
+}
+
+// markChatDeleted removes a chat row on the next flush
+func (md *MessageDatabase) markChatDeleted(id string) {
+	if p := md.persist; p != nil {
+		p.lock.Lock()
+		p.deadChats[id] = struct{}{}
+		delete(p.dirtyChats, id)
+		p.lock.Unlock()
+	}
 }
 
 func (md *MessageDatabase) markMsgDirty(id string) {
@@ -178,13 +231,14 @@ func (md *MessageDatabase) flushLoop() {
 func (md *MessageDatabase) flush() {
 	p := md.persist
 	p.lock.Lock()
-	msgIds, chatIds := p.dirtyMsgs, p.dirtyChats
-	if len(msgIds) == 0 && len(chatIds) == 0 {
+	msgIds, chatIds, deadIds := p.dirtyMsgs, p.dirtyChats, p.deadChats
+	if len(msgIds) == 0 && len(chatIds) == 0 && len(deadIds) == 0 {
 		p.lock.Unlock()
 		return
 	}
 	p.dirtyMsgs = make(map[string]struct{})
 	p.dirtyChats = make(map[string]struct{})
+	p.deadChats = make(map[string]struct{})
 	p.lock.Unlock()
 
 	msgs := make([]Message, 0, len(msgIds))
@@ -206,18 +260,18 @@ func (md *MessageDatabase) flush() {
 
 	tx, err := p.db.Begin()
 	if err != nil {
-		md.requeue(msgIds, chatIds)
+		md.requeue(msgIds, chatIds, deadIds)
 		return
 	}
 	msgStmt, err1 := tx.Prepare(`INSERT OR REPLACE INTO messages (id, chat_id, sender_id, contact_id,
 		contact_name, contact_short, ts, from_me, forwarded, text, kind, mime, file_name, unread, raw,
-		status, quoted_id, quoted_sender, quoted_name, quoted_text)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	chatStmt, err2 := tx.Prepare(`INSERT OR REPLACE INTO chats (id, is_group, name, unread, last_message)
-		VALUES (?, ?, ?, ?, ?)`)
+		status, quoted_id, quoted_sender, quoted_name, quoted_text, reactions)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	chatStmt, err2 := tx.Prepare(`INSERT OR REPLACE INTO chats (id, is_group, name, unread, last_message, community, parent)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`)
 	if err1 != nil || err2 != nil {
 		tx.Rollback()
-		md.requeue(msgIds, chatIds)
+		md.requeue(msgIds, chatIds, deadIds)
 		return
 	}
 	for _, m := range msgs {
@@ -228,19 +282,25 @@ func (md *MessageDatabase) flush() {
 		msgStmt.Exec(m.Id, m.ChatId, m.SenderId, m.ContactId, m.ContactName, m.ContactShort,
 			int64(m.Timestamp), b2i(m.FromMe), b2i(m.Forwarded), m.Text, string(m.Kind), m.MimeType,
 			m.FileName, b2i(m.Unread), raw, int(m.Status), m.QuotedId, m.QuotedSender, m.QuotedName,
-			m.QuotedText)
+			m.QuotedText, reactionsJSON(m.Reactions))
 	}
 	for _, c := range chats {
-		chatStmt.Exec(c.Id, b2i(c.IsGroup), c.Name, c.Unread, c.LastMessage)
+		chatStmt.Exec(c.Id, b2i(c.IsGroup), c.Name, c.Unread, c.LastMessage, b2i(c.IsCommunity), c.Parent)
+	}
+	for id := range deadIds {
+		tx.Exec(`DELETE FROM chats WHERE id = ?`, id)
 	}
 	if err := tx.Commit(); err != nil {
-		md.requeue(msgIds, chatIds)
+		md.requeue(msgIds, chatIds, deadIds)
 	}
 }
 
-func (md *MessageDatabase) requeue(msgIds, chatIds map[string]struct{}) {
+func (md *MessageDatabase) requeue(msgIds, chatIds, deadIds map[string]struct{}) {
 	p := md.persist
 	p.lock.Lock()
+	for id := range deadIds {
+		p.deadChats[id] = struct{}{}
+	}
 	for id := range msgIds {
 		p.dirtyMsgs[id] = struct{}{}
 	}

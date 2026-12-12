@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -44,11 +46,20 @@ var inputMeta *tview.TextView
 // message being replied to (nil when not replying)
 var replyTo *messages.Message
 
+// message being reacted to (nil when not reacting)
+var reactTo *messages.Message
+
+// WhatsApp's quick reactions, on keys 1-6 while reacting
+var quickReactions = []string{"👍", "❤️", "😂", "😮", "😢", "🙏"}
+
 // chats in list order; rebuildingChats mutes the list's changed callback
 var chatItems []messages.Chat
 var rebuildingChats bool
 var lastStatus messages.SessionStatus
 var renderWidth int
+
+// the screen as last drawn, for reading what a click landed on
+var lastScreen tcell.Screen
 
 var app *tview.Application
 
@@ -107,6 +118,15 @@ func updateInputMeta() {
 		return
 	}
 	t := config.T
+	if reactTo != nil {
+		var q []string
+		for i, e := range quickReactions {
+			q = append(q, fg(t.Accent)+fmt.Sprint(i+1)+"[-] "+clean(e))
+		}
+		inputMeta.SetText(fg(t.Accent) + "☺ [-]" + fg(t.Muted) + "react  " + strings.Join(q, "  ") +
+			"  ·  or type an emoji, enter sends (empty removes yours)  ·  esc cancels[-]")
+		return
+	}
 	if replyTo != nil {
 		name := clean(replyTo.ContactShort)
 		if replyTo.FromMe {
@@ -207,17 +227,19 @@ func styleWidgets() {
 	t := config.T
 	bg := col(t.Bg)
 	base := tcell.StyleDefault.Background(bg).Foreground(col(t.Fg))
-	for _, tv := range []*tview.TextView{header, footerLeft, footerRight, textView} {
+	for _, tv := range []*tview.TextView{headerTabs, headerName, footerLeft, footerRight, textView} {
 		tv.SetBackgroundColor(bg)
 		tv.SetTextColor(col(t.Fg))
 	}
 	rule.SetBackgroundColor(bg)
+	headerRule.SetBackgroundColor(bg)
+	headerBox.SetBackgroundColor(bg)
 	root.SetBackgroundColor(bg)
 
 	chatList.SetBackgroundColor(bg)
 	chatList.SetMainTextStyle(base)
 	chatList.SetSecondaryTextStyle(base.Foreground(col(t.Muted)))
-	chatList.SetSelectedStyle(base.Foreground(col(t.Accent)).Bold(true))
+	chatList.SetSelectedStyle(base) // the open chat's row is tinted instead
 
 	panel := panelColor()
 	textInput.SetBackgroundColor(panel)
@@ -284,8 +306,8 @@ func main() {
 
 	app = tview.NewApplication()
 
-	header = tview.NewTextView().SetDynamicColors(true).SetScrollable(false).SetWrap(false)
-	header.SetBorderPadding(0, 0, 1, 1)
+	activeTab = tabByName(config.Config.Ui.Tab)
+	makeHeader()
 
 	textView = tview.NewTextView().
 		SetDynamicColors(true).
@@ -323,7 +345,18 @@ func main() {
 		if key == tcell.KeyEnter || key == tcell.KeyCtrlJ {
 			return tcell.NewEventKey(tcell.KeyEnter, '\n', tcell.ModNone)
 		}
+		if reactTo != nil && key == tcell.KeyRune && textInput.GetText() == "" &&
+			event.Rune() >= '1' && event.Rune() <= rune('0'+len(quickReactions)) {
+			sendReaction(quickReactions[event.Rune()-'1'])
+			return nil
+		}
 		if key == tcell.KeyEscape {
+			if reactTo != nil {
+				reactTo = nil
+				textInput.SetText("", true)
+				updateInputMeta()
+				return nil
+			}
 			if replyTo != nil { // first esc cancels the reply, the next clears
 				replyTo = nil
 				updateInputMeta()
@@ -397,7 +430,7 @@ func main() {
 		AddItem(inputPadR, 2, 0, false)
 
 	root = tview.NewFlex().SetDirection(tview.FlexRow).
-		AddItem(header, 1, 0, false).
+		AddItem(headerBox, 2, 0, false).
 		AddItem(body, 0, 1, false).
 		AddItem(inputRow, 4, 0, true).
 		AddItem(footer, 1, 0, false)
@@ -407,6 +440,8 @@ func main() {
 
 	// re-wrap the messages when the window width changes
 	app.SetAfterDrawFunc(func(screen tcell.Screen) {
+		lastScreen = screen
+		tintSelectedChat(screen)
 		_, _, w, _ := textView.GetInnerRect()
 		if w > 0 && w != renderWidth {
 			renderWidth = w
@@ -418,15 +453,19 @@ func main() {
 	})
 
 	app.SetRoot(root, true)
-	// mouse capture stops the terminal from selecting/copying text, so it is
-	// off by default (toggle with /mouse or ui.mouse in the config)
-	app.EnableMouse(config.Config.Ui.Mouse)
+	// mouse: click a chat to open it, click a message to select it, double-click
+	// to open/play it, wheel to scroll. Hold Option (or Shift) to select text
+	// with the terminal; /mouse turns it off
+	app.EnableMouse(mouseEnabled)
+	setupMouse()
+	setupTabMouse()
 	app.SetFocus(textInput)
 	if err := sessionManager.StartManager(); err != nil {
 		PrintError(err)
 	}
 	LoadShortcuts()
 	app.Run()
+	stopAudio()
 	sessionManager.Close()
 }
 
@@ -443,25 +482,85 @@ func makeChatList() *tview.List {
 		if rebuildingChats || index < 0 || index >= len(chatItems) {
 			return
 		}
-		SetDisplayedChat(chatItems[index])
+		if chatItems[index].Id != currentReceiver.Id {
+			SetDisplayedChat(chatItems[index])
+		}
+	})
+	// enter or a click on the highlighted chat (e.g. the first one at start)
+	chatList.SetSelectedFunc(func(index int, _ string, _ string, _ rune) {
+		if index >= 0 && index < len(chatItems) && chatItems[index].Id != currentReceiver.Id {
+			SetDisplayedChat(chatItems[index])
+		}
 	})
 	return chatList
 }
 
-// list entry for a chat: marker, name, unread badge / muted preview line
+// list entry for a chat: name, status dot, unread badge / muted preview
+// line. The open chat is shown by a tinted row (tintSelectedChat), so
+// selected no longer changes the text.
 func chatItemText(c messages.Chat, selected bool) (string, string) {
 	t := config.T
 	name := chatName(c)
 	main := "  "
-	if selected {
-		main = fg(t.Accent) + "› [-]"
-	}
 	if c.Unread > 0 {
-		main += "[::b]" + tview.Escape(name) + "[::B] " + fg(t.Unread) + "●" + fmt.Sprint(c.Unread) + "[-]"
+		main += "[::b]" + tview.Escape(name) + "[::B]"
 	} else {
 		main += tview.Escape(name)
 	}
+	if c.HasStatus {
+		main += " " + fg(t.Ok) + "●[-]"
+	}
+	if c.Id == messages.STATUSSUFFIX {
+		// the feed: a green count of unseen statuses and who posted them
+		if c.Unread > 0 {
+			main += " " + fg(t.Ok) + "●" + fmt.Sprint(c.Unread) + "[-]"
+		}
+		sec := "no new updates"
+		if len(c.StatusFrom) > 0 {
+			sec = strings.Join(c.StatusFrom, ", ")
+		}
+		return main, "  " + tview.Escape(clean(sec))
+	}
+	if c.Unread > 0 {
+		main += " " + fg(t.Unread) + "●" + fmt.Sprint(c.Unread) + "[-]"
+	}
 	return main, "  " + chatPreview(c)
+}
+
+// paints the open chat's two list rows with the panel colour (tview's list
+// can only colour the first line of an item)
+func tintSelectedChat(screen tcell.Screen) {
+	if chatList == nil || currentReceiver.Id == "" {
+		return
+	}
+	idx := -1
+	for i, c := range chatItems {
+		if c.Id == currentReceiver.Id {
+			idx = i
+			break
+		}
+	}
+	offset, _ := chatList.GetOffset()
+	if idx < offset {
+		return
+	}
+	x0, y0, w, h := chatList.GetInnerRect()
+	// the list's side padding is part of the row too
+	x0, w = x0-1, w+2
+	bg := panelColor()
+	for row := 0; row < 2; row++ {
+		y := y0 + (idx-offset)*2 + row
+		if y >= y0+h {
+			return
+		}
+		for x := x0; x < x0+w; x++ {
+			r, comb, st, cw := screen.GetContent(x, y)
+			screen.SetContent(x, y, r, comb, st.Background(bg))
+			if cw == 2 {
+				x++
+			}
+		}
+	}
 }
 
 func handleFocusMessage(ev *tcell.EventKey) *tcell.EventKey {
@@ -497,7 +596,7 @@ func handleChatMove(key tcell.Key) func(ev *tcell.EventKey) *tcell.EventKey {
 			return nil
 		}
 		// nothing open yet: open the highlighted (first) chat instead of skipping it
-		if currentReceiver.Id == "" {
+		if currentReceiver.Id == "" || chatTab(currentReceiver) != activeTab {
 			idx := chatList.GetCurrentItem()
 			if idx >= 0 && idx < len(chatItems) {
 				SetDisplayedChat(chatItems[idx])
@@ -563,6 +662,7 @@ func safeReadClipboard() (clip string, err error) {
 }
 
 func quitApp() {
+	stopAudio()
 	select {
 	case sessionManager.CommandChannel <- messages.Command{"disconnect", nil}:
 	default:
@@ -590,6 +690,41 @@ func handleMessageCommand(command string) func(ev *tcell.EventKey) *tcell.EventK
 		}
 		return nil
 	}
+}
+
+// starts a reaction to the selected message
+func handleMessageReact(ev *tcell.EventKey) *tcell.EventKey {
+	hls := textView.GetHighlights()
+	if len(hls) == 0 {
+		return nil
+	}
+	for i := range curRegions {
+		if curRegions[i].Id == hls[0] {
+			m := curRegions[i]
+			reactTo = &m
+		}
+	}
+	replyTo = nil
+	ResetMsgSelection()
+	app.SetFocus(textInput)
+	textInput.SetText("", true)
+	updateInputMeta()
+	return nil
+}
+
+// sends emoji as your reaction to reactTo ("" removes it) and leaves react mode
+func sendReaction(emoji string) {
+	if reactTo == nil {
+		return
+	}
+	params := []string{reactTo.Id}
+	if emoji != "" {
+		params = append(params, emoji)
+	}
+	sessionManager.CommandChannel <- messages.Command{Name: "react", Params: params}
+	reactTo = nil
+	textInput.SetText("", true)
+	updateInputMeta()
 }
 
 // starts a reply to the selected message
@@ -717,6 +852,16 @@ func LoadShortcuts() {
 	if err := keyBindings.Set(config.Config.Keymap.CommandHelp, handleHelp); err != nil {
 		PrintErrorMsg("command_help:", err)
 	}
+	if config.Config.Keymap.NextTab != "" {
+		if err := keyBindings.Set(config.Config.Keymap.NextTab, handleNextTab); err != nil {
+			PrintErrorMsg("next_tab:", err)
+		}
+	}
+	if config.Config.Keymap.PrevTab != "" {
+		if err := keyBindings.Set(config.Config.Keymap.PrevTab, handlePrevTab); err != nil {
+			PrintErrorMsg("prev_tab:", err)
+		}
+	}
 	if config.Config.Keymap.Redraw != "" {
 		if err := keyBindings.Set(config.Config.Keymap.Redraw, func(ev *tcell.EventKey) *tcell.EventKey {
 			app.Sync()
@@ -757,6 +902,22 @@ func LoadShortcuts() {
 			PrintErrorMsg("message_reply:", err)
 		}
 	}
+	if config.Config.Keymap.MessageSpeed != "" {
+		if err := keysMessages.Set(config.Config.Keymap.MessageSpeed, func(ev *tcell.EventKey) *tcell.EventKey {
+			cycleAudioSpeed()
+			if hls := textView.GetHighlights(); len(hls) > 0 {
+				inputMeta.SetText(selectionHints(hls[0]))
+			}
+			return nil
+		}); err != nil {
+			PrintErrorMsg("message_speed:", err)
+		}
+	}
+	if config.Config.Keymap.MessageReact != "" {
+		if err := keysMessages.Set(config.Config.Keymap.MessageReact, handleMessageReact); err != nil {
+			PrintErrorMsg("message_react:", err)
+		}
+	}
 	keysMessages.SetKey(tcell.ModNone, tcell.KeyEscape, handleExitMessages)
 	keysMessages.SetKey(tcell.ModNone, tcell.KeyUp, handleMessagesMove(-1))
 	keysMessages.SetKey(tcell.ModNone, tcell.KeyDown, handleMessagesMove(1))
@@ -772,20 +933,31 @@ func LoadShortcuts() {
 	keysChatPanel := cbind.NewConfiguration()
 	keysChatPanel.SetRune(tcell.ModCtrl, 'u', handleChatPanelUp)
 	keysChatPanel.SetRune(tcell.ModCtrl, 'd', handleChatPanelDown)
-	chatList.SetInputCapture(keysChatPanel.Capture)
+	chatList.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
+		if ev = handleChatListTabKeys(ev); ev == nil {
+			return nil
+		}
+		return keysChatPanel.Capture(ev)
+	})
 }
 
 // prints help to chat view
 func PrintHelp() {
+	var hb strings.Builder
+	out := func(t string) { hb.WriteString(t) }
+	defer func() { printCallout(hb.String(), config.T.Subtle) }()
 	k := config.Config.Keymap
 	cmd := config.Config.General.CmdPrefix
 	out(helpSection("Keys", []helpRow{
 		{keyLabel(k.NextChat) + " / " + keyLabel(k.PrevChat), "next / previous chat"},
+		{keyLabel(k.NextTab), "next tab (Contacts, Groups, Channels, Status)"},
+		{"1-4, ← →", "switch tabs from the chat list"},
 		{"enter", "send"},
 		{"option+enter, ctrl+j", "new line"},
 		{"↑ ↓", "move in the input"},
 		{"shift+↑ ↓, pgup/pgdn", "scroll the chat"},
 		{keyLabel(k.CommandBacklog), "load older messages"},
+		{keyLabel(k.CommandRead), "mark the chat read (sends blue ticks)"},
 		{keyLabel(k.FocusChats), "focus the chat list"},
 		{keyLabel(k.FocusMessages), "select a message (reply, open, …)"},
 		{keyLabel(k.Redraw), "redraw the screen"},
@@ -793,20 +965,34 @@ func PrintHelp() {
 	}))
 	out(helpSection("Selected message", []helpRow{
 		{"↑ ↓  j k", "move"},
-		{k.MessageOpen, "open attachment"},
+		{k.MessageOpen, "open attachment, play/stop audio"},
+		{k.MessageSpeed, "voice note speed (1×, 1.5×, 2×)"},
 		{k.MessageDownload, "download attachment"},
 		{k.MessageShow, "show image"},
 		{k.MessageUrl, "open link"},
 		{k.MessageReply, "reply"},
+		{k.MessageReact, "react (1-6 quick picks, or any emoji)"},
 		{k.MessageInfo, "info"},
 		{k.MessageRevoke, "delete for everyone"},
 		{"esc", "back to the input"},
 	}))
+	if mouseEnabled {
+		out(helpSection("Mouse", []helpRow{
+			{"click", "open a chat or tab, select a message"},
+			{"double-click", "open attachment, play/stop audio"},
+			{"click a waveform", "play from there"},
+			{"wheel", "scroll"},
+			{"option+drag", "select text"},
+		}))
+	}
 	out("\n  " + fg(config.T.Accent) + cmd + "commands[-]" + fg(config.T.Muted) + " all commands  ·  " + fg(config.T.Accent) + "[-]" + fg(config.T.Accent) + cmd + "themes[-]" + fg(config.T.Muted) + " " + config.T.Name + "[-]\n")
 	out("  " + fg(config.T.Muted) + tview.Escape(config.GetConfigFilePath()) + "[-]\n")
 }
 
 func PrintCommands() {
+	var hb strings.Builder
+	out := func(t string) { hb.WriteString(t) }
+	defer func() { printCallout(hb.String(), config.T.Subtle) }()
 	c := config.Config.General.CmdPrefix
 	k := config.Config.Keymap
 	out(helpSection("Session", []helpRow{
@@ -818,11 +1004,12 @@ func PrintCommands() {
 	}))
 	out(helpSection("Chat", []helpRow{
 		{c + "backlog", "load " + fmt.Sprint(config.Config.General.BacklogMsgQuantity) + " older messages  " + keyLabel(k.CommandBacklog)},
-		{c + "read", "mark as read  " + keyLabel(k.CommandRead)},
+		{c + "read", "mark as read, sending blue ticks  " + keyLabel(k.CommandRead)},
 		{c + "upload <path>", "send a file"},
 		{c + "sendimage <path>", "send an image"},
 		{c + "sendvideo <path>", "send a video"},
 		{c + "sendaudio <path>", "send audio"},
+		{c + "stop", "stop the playing audio"},
 	}))
 	out(helpSection("Groups", []helpRow{
 		{c + "create <ids…> <subject>", "new group"},
@@ -834,13 +1021,19 @@ func PrintCommands() {
 	out(helpSection("Look", []helpRow{
 		{c + "theme <name>", strings.Join(config.ThemeNames(), ", ")},
 		{c + "receipts <name>", strings.Join(config.ReceiptStyleNames(), ", ")},
-		{c + "mouse", "toggle mouse (off = select text with the terminal)"},
+		{c + "stickers", "draw stickers in the chat, or just label them"},
+		{c + "images", "draw image previews in the chat, or just label them"},
+		{c + "mouse", "toggle mouse (option+drag selects text while it is on)"},
 	}))
 	out("\n" + fg(config.T.Muted) + "  " + keyLabel(k.Copyuser) + " copies a user id, " + keyLabel(k.Pasteuser) + " pastes it[-]\n")
 }
 
 // called when text is entered by the user
 func EnterCommand(key tcell.Key) {
+	if reactTo != nil {
+		sendReaction(strings.TrimSpace(sndTxt))
+		return
+	}
 	if sndTxt == "" {
 		return
 	}
@@ -906,18 +1099,27 @@ func EnterCommand(key tcell.Key) {
 	if sndTxt == cmdPrefix+"receipts" || strings.HasPrefix(sndTxt, cmdPrefix+"receipts ") {
 		name := strings.TrimSpace(strings.TrimPrefix(sndTxt, cmdPrefix+"receipts"))
 		textInput.SetText("", true)
-		if _, ok := config.ReceiptStyles[name]; !ok {
+		_, validStyle := config.ReceiptStyles[name]
+		if name != "off" && !validStyle {
 			var b strings.Builder
+			cur := config.Config.Ui.Receipts
+			if _, ok := config.ReceiptStyles[cur]; !ok {
+				cur = "off"
+			}
 			for _, n := range config.ReceiptStyleNames() {
-				set := config.ReceiptStyles[n]
 				mark := "  "
-				if n == config.Config.Ui.Receipts {
+				if n == cur {
 					mark = fg(config.T.Accent) + "› [-]"
 				}
+				if n == "off" {
+					b.WriteString(mark + n + "  " + fg(config.T.Muted) + "hidden[-]\n")
+					continue
+				}
+				set := config.ReceiptStyles[n]
 				b.WriteString(mark + n + "  " + fg(config.T.Muted) + set[0] + " sent  " + set[1] + " delivered  [-]" +
 					fg(config.T.Accent) + set[2] + "[-]" + fg(config.T.Muted) + " read[-]\n")
 			}
-			out("\n" + b.String() + fg(config.T.Muted) + "  " + cmdPrefix + "receipts <name>[-]\n")
+			printCallout(b.String()+fg(config.T.Muted)+cmdPrefix+"receipts <name>[-]", config.T.Subtle)
 			return
 		}
 		config.Config.Ui.Receipts = name
@@ -931,13 +1133,59 @@ func EnterCommand(key tcell.Key) {
 	}
 	if sndTxt == cmdPrefix+"mouse" {
 		mouseEnabled = !mouseEnabled
+		config.Config.Ui.Mouse = mouseEnabled
 		app.EnableMouse(mouseEnabled)
 		if mouseEnabled {
-			PrintText("mouse on: click/scroll work, hold Option/Shift to select text")
+			PrintText("mouse on: click a chat or message, double-click plays/opens, wheel scrolls; hold Option to select text")
 		} else {
 			PrintText("mouse off: select and copy text with the terminal")
 		}
 		textInput.SetText("", true)
+		if err := config.SaveUi("mouse", fmt.Sprint(mouseEnabled)); err != nil {
+			PrintError(fmt.Errorf("not saved: %v", err))
+		}
+		return
+	}
+	if sndTxt == cmdPrefix+"images" {
+		config.Config.Ui.Images = !config.Config.Ui.Images
+		textInput.SetText("", true)
+		if currentReceiver.Id != "" && len(curRegions) > 0 {
+			renderScreen(curRegions, hiddenCount)
+		}
+		if config.Config.Ui.Images {
+			PrintText("image previews are drawn in the chat")
+		} else {
+			PrintText("images show as ▣ image")
+		}
+		if err := config.SaveUi("images", fmt.Sprint(config.Config.Ui.Images)); err != nil {
+			PrintError(fmt.Errorf("not saved: %v", err))
+		}
+		return
+	}
+	if sndTxt == cmdPrefix+"stickers" {
+		config.Config.Ui.Stickers = !config.Config.Ui.Stickers
+		textInput.SetText("", true)
+		if currentReceiver.Id != "" && len(curRegions) > 0 {
+			renderScreen(curRegions, hiddenCount)
+		}
+		if config.Config.Ui.Stickers {
+			PrintText("stickers are drawn in the chat")
+		} else {
+			PrintText("stickers show as ◇ sticker")
+		}
+		if err := config.SaveUi("stickers", fmt.Sprint(config.Config.Ui.Stickers)); err != nil {
+			PrintError(fmt.Errorf("not saved: %v", err))
+		}
+		return
+	}
+	if sndTxt == cmdPrefix+"stop" {
+		textInput.SetText("", true)
+		if stopAudio() {
+			PrintText("■ stopped")
+			updateFooter()
+		} else {
+			PrintText("nothing is playing")
+		}
 		return
 	}
 	if strings.HasPrefix(sndTxt, cmdPrefix) {
@@ -1001,7 +1249,35 @@ func ResetMsgSelection() {
 
 // prints text to the TextView
 func PrintText(txt string) {
-	out(fmt.Sprintln(systemLine(txt)))
+	printCallout(fg(config.T.Muted)+txt+"[-]", config.T.Subtle)
+}
+
+// whether the last thing written to the message view was a callout, so the
+// next one joins it instead of starting a new block
+var lastCallout bool
+var calloutLock sync.Mutex
+
+func printCallout(text, bar string) {
+	width := renderWidth
+	if width <= 0 {
+		width = 80
+	}
+	calloutLock.Lock()
+	gap := !lastCallout
+	lastCallout = true
+	calloutLock.Unlock()
+	body := callout(text, bar, width)
+	if gap {
+		body = "\n" + body
+	}
+	out(body)
+}
+
+// called whenever chat content is written, so the next callout starts fresh
+func endCallout() {
+	calloutLock.Lock()
+	lastCallout = false
+	calloutLock.Unlock()
 }
 
 // prints an error to the TextView
@@ -1009,7 +1285,7 @@ func PrintError(err error) {
 	if err == nil {
 		return
 	}
-	out(fmt.Sprintln(errorLine(tview.Escape(err.Error()))))
+	printCallout(errorLine(tview.Escape(err.Error())), config.T.Err)
 }
 
 // prints an error to the TextView
@@ -1017,13 +1293,24 @@ func PrintErrorMsg(text string, err error) {
 	if err == nil {
 		return
 	}
-	out(fmt.Sprintln(errorLine(text + " " + tview.Escape(err.Error()))))
+	printCallout(errorLine(text+" "+tview.Escape(err.Error())), config.T.Err)
 }
 
 // prints an image attachment to the TextView (by message id)
 func PrintImage(path string) {
 	var err error
-	cmdParts := strings.Split(config.Config.General.ShowCommand, " ")
+	cmdParts := strings.Fields(config.Config.General.ShowCommand)
+	if len(cmdParts) == 0 || !commandExists(cmdParts[0]) {
+		// no (or no installed) show_command: draw it ourselves
+		if art, err := fullImageArt(path); err == nil {
+			endCallout()
+			fmt.Fprint(textView, "\n"+art+"\n")
+			textView.ScrollToEnd()
+		} else {
+			PrintError(err)
+		}
+		return
+	}
 	cmdParts = append(cmdParts, path)
 	var cmd *exec.Cmd
 	size := len(cmdParts)
@@ -1035,6 +1322,7 @@ func PrintImage(path string) {
 	var stdout io.ReadCloser
 	if stdout, err = cmd.StdoutPipe(); err == nil {
 		if err = cmd.Start(); err == nil {
+			endCallout()
 			reader := bufio.NewReader(stdout)
 			io.Copy(tview.ANSIWriter(textView), reader)
 			return
@@ -1055,12 +1343,17 @@ func updateFooter() {
 	}
 	k := config.Config.Keymap
 	cmd := config.Config.General.CmdPrefix
-	footerLeft.SetText(joinHints(
+	var hints []string
+	if s := audioStatus(); s != "" {
+		hints = append(hints, s, hint(cmd+"stop", ""))
+	}
+	footerLeft.SetText(joinHints(append(hints,
 		hint("tab", "chats"),
+		hint(keyLabel(k.NextTab), "tabs"),
 		hint("⇧↑↓", "scroll"),
 		hint(keyLabel(k.CommandBacklog), "history"),
 		hint(cmd+"help", ""),
-	))
+	)...))
 	t := config.T
 	state := fg(t.Err) + "●[-] " + fg(t.Muted) + "offline[-]"
 	if lastStatus.Connected {
@@ -1069,38 +1362,37 @@ func updateFooter() {
 	footerRight.SetText(state + fg(t.Subtle) + "  ·  [-]" + fg(t.Muted) + t.Name + "[-]")
 }
 
-func updateHeader() {
-	if header == nil {
-		return
-	}
-	t := config.T
-	out := fg(t.Accent) + "[::b]W H A T S C L I[::B][-]"
-	if currentReceiver.Id != "" {
-		name := chatName(currentReceiver)
-		out += fg(t.Subtle) + "  ·  [-]" + fg(t.Fg) + "[::b]" + tview.Escape(name) + "[::B][-]"
-		if sub := chatSubtitle(currentReceiver); sub != "" {
-			out += "  " + fg(t.Muted) + sub + "[-]"
-		}
-	}
-	header.SetText(out)
-}
-
 // sets the current chat, loads text from storage to TextView
 func SetDisplayedChat(wid messages.Chat) {
 	prevId := currentReceiver.Id
+	if wid.Id == messages.STATUSSUFFIX {
+		statusNewIds = map[string]bool{} // what's new is decided afresh each time
+	}
 	currentReceiver = wid
 	replyTo = nil
+	tabLast[chatTab(wid)] = wid.Id
+	if t := chatTab(wid); t != activeTab && wid.Id != "" {
+		activeTab = t
+		rebuildChatList()
+	}
 	app.Sync() // repaint fully: clears anything a wide character left behind
+	textView.Highlight()
 	textView.Clear()
+	endCallout()
 	updateHeader()
 	name := chatName(wid)
-	textInput.SetPlaceholder("Message " + name + "…")
+	if wid.Id == messages.STATUSSUFFIX {
+		k := config.Config.Keymap
+		textInput.SetPlaceholder(keyLabel(k.FocusMessages) + " selects a status, " + k.MessageReply + " replies to it")
+	} else {
+		textInput.SetPlaceholder("Message " + name + "…")
+	}
 	updateInputMeta()
 	markChatSelected(prevId, wid.Id)
 	sessionManager.SelectChat(currentReceiver.Id)
 }
 
-// moves the › marker in the chat list
+// refreshes the old and new open chat's list entries
 func markChatSelected(prevId, newId string) {
 	for i, c := range chatItems {
 		if c.Id == prevId || c.Id == newId {
@@ -1127,10 +1419,26 @@ func renderScreen(msgs []messages.Message, hidden int) {
 	if hidden > 0 {
 		b.WriteString(systemLine(fmt.Sprintf("%d older messages not shown", hidden)) + "\n")
 	}
-	b.WriteString(renderMessages(msgs, width))
+	if currentReceiver.Id == messages.STATUSSUFFIX {
+		feed, shown := renderStatusFeed(msgs, width)
+		b.WriteString(feed)
+		msgs = shown
+	} else {
+		b.WriteString(renderMessages(msgs, width))
+	}
+	sel := textView.GetHighlights()
 	textView.Clear()
+	endCallout()
 	textView.SetText(b.String())
-	textView.ScrollToEnd()
+	// keep a selected message selected (and in view) across redraws
+	if len(sel) > 0 {
+		textView.Highlight(sel...)
+		textView.ScrollToHighlight()
+	} else if currentReceiver.Id == messages.STATUSSUFFIX {
+		textView.ScrollToBeginning() // the feed reads top down, new first
+	} else {
+		textView.ScrollToEnd()
+	}
 	curRegions = msgs
 	hiddenCount = hidden
 }
@@ -1151,6 +1459,11 @@ func (u UiHandler) NewMessage(msg messages.Message) {
 			width = 80
 		}
 		curRegions = append(curRegions, msg)
+		if currentReceiver.Id == messages.STATUSSUFFIX {
+			renderScreen(curRegions, hiddenCount) // the feed is grouped, not appended to
+			return
+		}
+		endCallout()
 		out(renderMessage(prev, &msg, width))
 		textView.ScrollToEnd()
 	})
@@ -1167,6 +1480,7 @@ func (u UiHandler) NewScreen(msgs []messages.Message) {
 	go app.QueueUpdateDraw(func() {
 		if len(msgs) == 0 {
 			textView.Clear()
+			endCallout()
 			curRegions = nil
 			if currentReceiver.Id == "" {
 				PrintHelp()
@@ -1208,22 +1522,22 @@ func (u UiHandler) applyChats(ids []messages.Chat) {
 	go app.QueueUpdateDraw(func() {
 		rebuildingChats = true
 		defer func() { rebuildingChats = false }()
-		chatItems = ids
-		chatList.Clear()
-		sel := -1
+		// the status feed is pinned to the top
 		for i, c := range ids {
+			if c.Id == messages.STATUSSUFFIX && i > 0 {
+				pinned := append([]messages.Chat{c}, ids[:i]...)
+				ids = append(pinned, ids[i+1:]...)
+				break
+			}
+		}
+		allChats = ids
+		for _, c := range ids {
 			// refresh the open chat (name, unread count)
 			if c.Id == currentReceiver.Id {
 				currentReceiver = c
-				sel = i
 			}
-			main, sec := chatItemText(c, c.Id == currentReceiver.Id)
-			chatList.AddItem(main, sec, 0, nil)
 		}
-		if sel >= 0 {
-			chatList.SetCurrentItem(sel)
-		}
-		updateHeader()
+		rebuildChatList()
 	})
 }
 
@@ -1242,7 +1556,53 @@ func (u UiHandler) PrintFile(path string) {
 }
 
 func (u UiHandler) OpenFile(path string) {
+	if quickLook(path) {
+		return
+	}
 	open.Run(path)
+}
+
+// on macOS videos open in QuickTime Player instead of the TV app (Quick
+// Look's qlmanage crashes on videos on current macOS)
+func quickLook(path string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".mp4", ".m4v", ".mov", ".3gp":
+	default:
+		return false
+	}
+	return exec.Command("open", "-a", "QuickTime Player", path).Run() == nil
+}
+
+// redraws the open chat once newly downloaded stickers are in (batched)
+var stickerRedraw sync.Mutex
+var stickerRedrawPending bool
+
+func (u UiHandler) StickerReady(chatId string) {
+	stickerRedraw.Lock()
+	if stickerRedrawPending {
+		stickerRedraw.Unlock()
+		return
+	}
+	stickerRedrawPending = true
+	stickerRedraw.Unlock()
+	time.AfterFunc(300*time.Millisecond, func() {
+		stickerRedraw.Lock()
+		stickerRedrawPending = false
+		stickerRedraw.Unlock()
+		app.QueueUpdateDraw(func() {
+			// stickers of the open chat; others are drawn when it opens
+			if len(curRegions) > 0 {
+				renderScreen(curRegions, hiddenCount)
+			}
+		})
+	})
+}
+
+func (u UiHandler) PlayAudio(msg messages.Message, path string) {
+	playMessageAudio(msg, path)
 }
 
 func (u UiHandler) SetStatus(status messages.SessionStatus) {
@@ -1252,5 +1612,6 @@ func (u UiHandler) SetStatus(status messages.SessionStatus) {
 }
 
 func (u UiHandler) GetWriter() io.Writer {
+	endCallout() // raw output (the QR code) follows
 	return textView
 }

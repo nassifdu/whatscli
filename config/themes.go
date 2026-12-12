@@ -27,6 +27,8 @@ type Theme struct {
 	Unread  string   // unread badges
 	Ok      string   // online, success
 	Err     string   // offline, errors
+	Brand   string   // wordmark block (the theme's Ok green unless set)
+	BrandFg string   // text on the wordmark block
 	Senders []string // colours for other people's names
 }
 
@@ -79,7 +81,7 @@ var Themes = map[string]Theme{
 	"terminal": {
 		Panel: "", Bg: "", Surface: "", Fg: "", Muted: "gray", Subtle: "gray",
 		Accent: "yellow", Accent2: "teal", Me: "olive", Unread: "maroon",
-		Ok: "green", Err: "red",
+		Ok: "green", Err: "red", Brand: "green", BrandFg: "black",
 		Senders: []string{"aqua", "fuchsia", "lime", "yellow", "blue", "red"},
 	},
 }
@@ -131,6 +133,15 @@ func ApplyTheme(name string) bool {
 	set(&t.Unread, o.UnreadCount)
 	set(&t.Ok, o.Positive)
 	set(&t.Err, o.Negative)
+	// the wordmark is the theme's own green, with the theme's background as
+	// its text (kept even when ui.transparent clears Bg)
+	if t.Brand == "" {
+		t.Brand = t.Ok
+	}
+	if t.BrandFg == "" {
+		t.BrandFg = Themes[name].Bg
+	}
+	set(&t.Brand, o.Brand)
 	if senders0 != "" {
 		t.Senders = []string{senders0}
 	}
@@ -179,12 +190,12 @@ var ReceiptStyles = map[string][3]string{
 	"ticks":   {"╵", "╎", "┃"},
 }
 
-// ReceiptStyleNames lists the receipt styles alphabetically.
+// ReceiptStyleNames lists "off" followed by the receipt styles alphabetically.
 func ReceiptStyleNames() []string {
-	names := make([]string, 0, len(ReceiptStyles))
+	names := make([]string, 0, len(ReceiptStyles)+1)
 	for n := range ReceiptStyles {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	return names
+	return append([]string{"off"}, names...)
 }

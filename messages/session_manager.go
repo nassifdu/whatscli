@@ -104,6 +104,10 @@ func (sm *SessionManager) runManager() error {
 	if client == nil {
 		return errors.New("could not establish WhatsApp connection")
 	}
+	// one chat per person: fold LID chats into their phone-number chats
+	if n := sm.mergeLIDChats(); n > 0 {
+		sm.uiHandler.SetChats(sm.db.GetChatIds())
+	}
 
 	if err = sm.loginWithConnection(client); err != nil {
 		sm.uiHandler.PrintError(err)
@@ -154,6 +158,14 @@ func (sm *SessionManager) setCurrentReceiver(id string) {
 	sm.currentReceiver = id
 	sm.receiverLock.Unlock()
 	sm.uiHandler.NewScreen(sm.getMessages(id))
+	if id == STATUSSUFFIX {
+		// seen, locally only: the people who posted aren't told
+		sm.db.MarkChatRead(id)
+		sm.uiHandler.SetChats(sm.db.GetChatIds())
+	}
+	if strings.HasSuffix(id, "@"+types.NewsletterServer) {
+		go sm.fetchChannel(id, 50)
+	}
 }
 
 // queues a status refresh; never blocks (the manager goroutine itself sends
@@ -384,13 +396,22 @@ func (sm *SessionManager) loadRecentChats() {
 		}
 	}
 
+	sm.loadChannels()
+
 	groups, err := sm.client.GetJoinedGroups(context.Background())
 	if err == nil {
 		for _, group := range groups {
+			parent := ""
+			if !group.LinkedParentJID.IsEmpty() {
+				parent = group.LinkedParentJID.String()
+			}
+			sm.db.SetChatCommunity(group.JID.String(), group.IsParent, parent)
 			sm.db.AddChat(Chat{
-				Id:      group.JID.String(),
-				IsGroup: true,
-				Name:    group.Name,
+				Id:          group.JID.String(),
+				IsGroup:     true,
+				Name:        group.Name,
+				IsCommunity: group.IsParent,
+				Parent:      parent,
 			})
 			addedChats++
 		}
@@ -422,12 +443,25 @@ func (sm *SessionManager) loadContacts() map[types.JID]types.ContactInfo {
 		if name == "" {
 			name = jid.User
 		}
+		id := jid.String()
+		if jid.Server == types.HiddenUserServer {
+			if pn := sm.canonical(jid); pn != jid {
+				if _, dup := contacts[pn]; dup {
+					continue // the phone-number entry wins
+				}
+				id = pn.String()
+			}
+		}
 		sm.db.AddContact(Contact{
-			Id:    jid.String(),
+			Id:    id,
 			Name:  name,
 			Short: contact.PushName,
 		})
 		contactCount++
+	}
+	// names may have changed since the messages were stored
+	if contactCount > 0 && sm.db.RefreshContactNames() {
+		sm.refreshNames()
 	}
 	if contactCount > 0 {
 		sm.uiHandler.PrintText(fmt.Sprintf("Loaded %d contacts", contactCount))
@@ -541,6 +575,10 @@ func (sm *SessionManager) execCommand(command Command) {
 		sm.sendMediaCommand(command.Params, MessageKindAudio)
 	case "revoke":
 		sm.revokeMessage(command.Params)
+	case "react":
+		sm.sendReaction(command.Params)
+	case "fetchsticker":
+		sm.fetchSticker(command.Params)
 	case "leave":
 		sm.leaveCurrentGroup()
 	case "create":
@@ -576,6 +614,12 @@ func (sm *SessionManager) loadBacklog() {
 		return
 	}
 
+	if strings.HasSuffix(sm.receiver(), "@"+types.NewsletterServer) {
+		// channels have no history sync: ask the channel for more posts
+		have := len(sm.db.GetMessages(sm.receiver()))
+		go sm.fetchChannel(sm.receiver(), have+config.Config.General.BacklogMsgQuantity)
+		return
+	}
 	existingMessages := sm.db.GetMessages(sm.receiver())
 	sm.uiHandler.PrintText("Retrieving message history...")
 
@@ -642,6 +686,9 @@ func (sm *SessionManager) markCurrentChatRead() {
 	}
 
 	unreadMessages := sm.db.MarkChatRead(sm.receiver())
+	if len(unreadMessages) > 0 {
+		sm.uiHandler.NewScreen(sm.getMessages(sm.receiver())) // drops the unread rule
+	}
 	if len(unreadMessages) == 0 {
 		sm.uiHandler.SetChats(sm.db.GetChatIds())
 		sm.uiHandler.PrintText("No unread messages in current chat")
@@ -717,7 +764,12 @@ func (sm *SessionManager) downloadCommand(params []string, preview, show bool) {
 		return
 	}
 	if preview {
-		sm.uiHandler.OpenFile(path)
+		// audio plays in the background instead of in whatever app owns the file type
+		if msg.Kind == MessageKindAudio || strings.HasPrefix(msg.MimeType, "audio/") {
+			sm.uiHandler.PlayAudio(msg, path)
+		} else {
+			sm.uiHandler.OpenFile(path)
+		}
 		return
 	}
 	sm.uiHandler.PrintText("[::d] -> " + path + "[::-]")
@@ -752,6 +804,93 @@ func (sm *SessionManager) sendMediaCommand(params []string, kind MessageKind) {
 	}
 	path := strings.Join(params, " ")
 	sm.uiHandler.PrintError(sm.sendMedia(sm.receiver(), path, kind))
+}
+
+// react <message-id> [emoji]: reacts to a message; no emoji removes yours
+func (sm *SessionManager) sendReaction(params []string) {
+	if !checkParam(params, 1) {
+		sm.printCommandUsage("react", "[message-id[] [emoji[]")
+		return
+	}
+	client := sm.client
+	if client == nil || !client.IsConnected() {
+		sm.uiHandler.PrintError(errors.New("not connected to WhatsApp"))
+		return
+	}
+	msg, ok := sm.db.GetMessage(params[0])
+	if !ok {
+		sm.uiHandler.PrintError(errors.New("message not found"))
+		return
+	}
+	emoji := strings.TrimSpace(strings.Join(params[1:], " "))
+	chat, err := types.ParseJID(msg.ChatId)
+	if err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("invalid chat JID: %v", err))
+		return
+	}
+	var sender types.JID
+	if msg.FromMe {
+		if client.Store != nil && client.Store.ID != nil {
+			sender = client.Store.ID.ToNonAD()
+		}
+	} else if msg.SenderId != "" {
+		if j, perr := types.ParseJID(msg.SenderId); perr == nil {
+			sender = j.ToNonAD()
+		}
+	} else {
+		sender = chat
+	}
+	sm.lastSent = time.Now()
+	if _, err = client.SendMessage(context.Background(), chat, client.BuildReaction(chat, sender, types.MessageID(msg.Id), emoji)); err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("failed to send reaction: %v", err))
+		return
+	}
+	if c := sm.db.SetReaction(msg.Id, "me", emoji); c != "" && c == sm.receiver() {
+		sm.uiHandler.NewScreen(sm.getMessages(c))
+	}
+}
+
+// StickerPath is where a sticker message's image is kept once downloaded.
+func StickerPath(id string) string {
+	return filepath.Join(config.GetStickerDir(), filepath.Base(id)+".webp")
+}
+
+var stickerFailed sync.Map // ids that could not be downloaded (don't retry)
+
+// fetchsticker <message-id>: downloads a sticker for display
+func (sm *SessionManager) fetchSticker(params []string) {
+	if len(params) == 0 {
+		return
+	}
+	id := params[0]
+	if _, failed := stickerFailed.Load(id); failed {
+		return
+	}
+	path := StickerPath(id)
+	if _, err := os.Stat(path); err == nil {
+		return
+	}
+	if sm.client == nil || !sm.client.IsConnected() {
+		return // tried again the next time the chat is drawn
+	}
+	msg, ok := sm.db.GetMessage(id)
+	if !ok {
+		return
+	}
+	media, err := downloadableFromMessage(msg)
+	if err != nil {
+		stickerFailed.Store(id, true)
+		return
+	}
+	data, err := sm.client.Download(context.Background(), media)
+	if err != nil {
+		stickerFailed.Store(id, true) // usually expired media
+		return
+	}
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	if os.WriteFile(path, data, 0o644) == nil {
+		sm.uiHandler.StickerReady(msg.ChatId)
+	}
 }
 
 func (sm *SessionManager) revokeMessage(params []string) {
@@ -921,6 +1060,10 @@ func (sm *SessionManager) sendText(wid, text string) {
 		return
 	}
 
+	if wid == STATUSSUFFIX {
+		sm.uiHandler.PrintError(errors.New("select a status and press r to reply to it (posting statuses isn't supported)"))
+		return
+	}
 	receiver, err := types.ParseJID(wid)
 	if err != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
@@ -950,14 +1093,23 @@ func (sm *SessionManager) sendReply(chatID, quotedID, text string) {
 		sm.uiHandler.PrintError(errors.New("not connected to WhatsApp"))
 		return
 	}
-	receiver, err := types.ParseJID(chatID)
-	if err != nil {
-		sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
-		return
-	}
 	quoted, ok := sm.db.GetMessage(quotedID)
 	if !ok {
 		sm.uiHandler.PrintError(errors.New("the message you are replying to is not stored"))
+		return
+	}
+	// a reply to a status goes to the poster's own chat
+	fromStatus := quoted.ChatId == STATUSSUFFIX
+	if fromStatus {
+		if quoted.FromMe || quoted.ContactId == "" {
+			sm.uiHandler.PrintError(errors.New("you can only reply to other people's statuses"))
+			return
+		}
+		chatID = quoted.ContactId
+	}
+	receiver, err := types.ParseJID(chatID)
+	if err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
 		return
 	}
 	participant := chatID
@@ -978,6 +1130,9 @@ func (sm *SessionManager) sendReply(chatID, quotedID, text string) {
 			QuotedMessage: quoted.RawMessage,
 		},
 	}}
+	if fromStatus {
+		raw.ExtendedTextMessage.ContextInfo.RemoteJID = proto.String(STATUSSUFFIX)
+	}
 	sm.lastSent = time.Now()
 	resp, err := client.SendMessage(context.Background(), receiver, raw)
 	if err != nil {
@@ -993,9 +1148,14 @@ func (sm *SessionManager) sendReply(chatID, quotedID, text string) {
 			newMsg.QuotedName = quoted.ContactName
 		}
 	}
+	if fromStatus {
+		newMsg.QuotedName = "status"
+	}
 	sm.db.AddMessage(newMsg, false)
 	if sm.receiver() == chatID {
 		sm.uiHandler.NewMessage(newMsg)
+	} else if fromStatus {
+		sm.uiHandler.PrintText("replied in " + sm.db.GetIdName(chatID) + "'s chat")
 	}
 	sm.uiHandler.SetChats(sm.db.GetChatIds())
 }
@@ -1164,6 +1324,28 @@ func (eh *eventHandler) Handle(evt interface{}) {
 		eh.handleHistorySync(v)
 	case *events.Receipt:
 		eh.handleReceipt(v)
+	case *events.Contact:
+		eh.contactChanged(v.JID)
+	case *events.PushName:
+		eh.contactChanged(v.JID)
+	case *events.BusinessName:
+		eh.contactChanged(v.JID)
+	case *events.GroupInfo:
+		if v.Name != nil && eh.sm.db.SetChatName(v.JID.String(), v.Name.Name) {
+			eh.sm.refreshNames()
+		}
+	case *events.MarkChatAsRead:
+		// read (or marked unread) on another device
+		chat := eh.sm.canonical(v.JID).String()
+		if v.Action.GetRead() {
+			eh.sm.db.MarkChatRead(chat)
+		} else {
+			eh.sm.db.MarkChatUnread(chat)
+		}
+		eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
+		if chat == eh.sm.receiver() {
+			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(chat))
+		}
 	case *events.Connected:
 		eh.sm.sendStatus(true)
 	case *events.Disconnected:
@@ -1187,11 +1369,18 @@ func (eh *eventHandler) handleLiveMessage(evt *events.Message) {
 		}
 		eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
 		return
+	case "reaction":
+		chat := eh.sm.db.SetReaction(msg.Id, msg.SenderId, msg.Text)
+		if chat != "" && chat == eh.sm.receiver() {
+			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(chat))
+		}
+		return
 	case "ignore":
 		return
 	}
 
-	markUnread := !msg.FromMe && msg.ChatId != eh.sm.receiver()
+	// statuses stay new while the feed is open; opening it again marks them seen
+	markUnread := !msg.FromMe && (msg.ChatId != eh.sm.receiver() || msg.ChatId == STATUSSUFFIX)
 	isNew := eh.sm.db.AddMessage(msg, markUnread)
 	if msg.ChatId == eh.sm.receiver() {
 		if isNew {
@@ -1199,7 +1388,7 @@ func (eh *eventHandler) handleLiveMessage(evt *events.Message) {
 		} else {
 			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(msg.ChatId))
 		}
-	} else if markUnread && msg.Timestamp > uint64(time.Now().Unix()-30) {
+	} else if markUnread && msg.ChatId != STATUSSUFFIX && msg.Timestamp > uint64(time.Now().Unix()-30) {
 		if err := notify(msg.ContactShort, msg.Text); err != nil {
 			eh.sm.uiHandler.PrintError(err)
 		}
@@ -1219,8 +1408,12 @@ func (eh *eventHandler) handleReceipt(evt *events.Receipt) {
 	case types.ReceiptTypePlayed:
 		status = StatusPlayed
 	case types.ReceiptTypeReadSelf, types.ReceiptTypePlayedSelf:
-		eh.sm.db.MarkChatRead(evt.Chat.String())
+		chat := eh.sm.canonical(evt.Chat).String()
+		eh.sm.db.MarkChatRead(chat)
 		eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
+		if chat == eh.sm.receiver() {
+			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(chat))
+		}
 		return
 	default:
 		return
@@ -1255,6 +1448,7 @@ func (eh *eventHandler) handleHistorySync(evt *events.HistorySync) {
 		if err != nil {
 			continue
 		}
+		chatID = eh.sm.canonical(chatJID).String() // chatJID stays as sent, for parsing
 
 		chatName := conv.GetName()
 		if chatName == "" {
@@ -1286,8 +1480,32 @@ func (eh *eventHandler) handleHistorySync(evt *events.HistorySync) {
 				continue
 			}
 			msg, action, ok := eh.normalizeEventMessage(parsed)
+			if ok && action == "reaction" {
+				eh.sm.db.SetReaction(msg.Id, msg.SenderId, msg.Text)
+				continue
+			}
 			if !ok || action != "" {
 				continue
+			}
+			// reactions to this message, as the phone knows them
+			for _, r := range webMsg.GetReactions() {
+				if r.GetText() == "" || r.GetKey() == nil {
+					continue
+				}
+				who := "me"
+				if !r.GetKey().GetFromMe() {
+					who = r.GetKey().GetParticipant()
+					if who == "" {
+						who = r.GetKey().GetRemoteJID()
+					}
+					if j, err := types.ParseJID(who); err == nil {
+						who = eh.sm.canonical(j.ToNonAD()).String()
+					}
+				}
+				if msg.Reactions == nil {
+					msg.Reactions = map[string]string{}
+				}
+				msg.Reactions[who] = r.GetText()
 			}
 			if st := MessageStatus(webMsg.GetStatus()); msg.FromMe && st >= StatusSent {
 				msg.Status = st
@@ -1312,10 +1530,22 @@ func (eh *eventHandler) normalizeEventMessage(evt *events.Message) (Message, str
 		if protocol.GetType() == waProto.ProtocolMessage_REVOKE && protocol.GetKey() != nil {
 			return Message{
 				Id:     protocol.GetKey().GetID(),
-				ChatId: evt.Info.Chat.String(),
+				ChatId: eh.sm.canonical(evt.Info.Chat).String(),
 			}, "revoke", true
 		}
 		return Message{}, "ignore", false
+	}
+	if r := evt.Message.GetReactionMessage(); r != nil && r.GetKey() != nil {
+		who := "me"
+		if !evt.Info.IsFromMe {
+			who = eh.sm.canonical(evt.Info.Sender.ToNonAD()).String()
+		}
+		return Message{
+			Id:       r.GetKey().GetID(), // the message reacted to
+			ChatId:   eh.sm.canonical(evt.Info.Chat).String(),
+			Text:     r.GetText(), // empty: reaction removed
+			SenderId: who,
+		}, "reaction", true
 	}
 
 	msg, ok := eh.messageFromInfo(evt.Info, evt.Message)
@@ -1329,7 +1559,7 @@ func (eh *eventHandler) messageFromInfo(info types.MessageInfo, raw *waProto.Mes
 	}
 	if ctx := contextInfoOf(raw); ctx != nil && ctx.GetStanzaID() != "" {
 		msg.QuotedId = ctx.GetStanzaID()
-		msg.QuotedSender = ctx.GetParticipant()
+		msg.QuotedSender = eh.sm.canonicalID(ctx.GetParticipant())
 		msg.QuotedText = quotedText(ctx.GetQuotedMessage())
 		msg.QuotedName = eh.sm.displayName(ctx.GetParticipant())
 	}
@@ -1349,6 +1579,8 @@ func contextInfoOf(raw *waProto.Message) *waProto.ContextInfo {
 		return raw.GetAudioMessage().GetContextInfo()
 	case raw.GetDocumentMessage() != nil:
 		return raw.GetDocumentMessage().GetContextInfo()
+	case raw.GetStickerMessage() != nil:
+		return raw.GetStickerMessage().GetContextInfo()
 	}
 	return nil
 }
@@ -1370,6 +1602,8 @@ func quotedText(q *waProto.Message) string {
 		return mediaDisplayText(MessageKindAudio, "", "")
 	case q.GetDocumentMessage() != nil:
 		return mediaDisplayText(MessageKindDocument, q.GetDocumentMessage().GetFileName(), "")
+	case q.GetStickerMessage() != nil:
+		return mediaDisplayText(MessageKindSticker, "", "")
 	}
 	return ""
 }
@@ -1396,8 +1630,8 @@ func (eh *eventHandler) messageFromInfoBase(info types.MessageInfo, raw *waProto
 		return Message{}, false
 	}
 
-	chatID := info.Chat.String()
-	if chatID == "" {
+	chatID := eh.sm.canonical(info.Chat).String()
+	if info.Chat.IsEmpty() || chatID == "" {
 		return Message{}, false
 	}
 
@@ -1405,7 +1639,7 @@ func (eh *eventHandler) messageFromInfoBase(info types.MessageInfo, raw *waProto
 	msg := Message{
 		Id:           string(info.ID),
 		ChatId:       chatID,
-		SenderId:     info.Sender.String(),
+		SenderId:     eh.sm.canonical(info.Sender).String(),
 		ContactId:    contactID,
 		ContactName:  contactName,
 		ContactShort: contactShort,
@@ -1446,6 +1680,13 @@ func (eh *eventHandler) messageFromInfoBase(info types.MessageInfo, raw *waProto
 		msg.Text = mediaDisplayText(MessageKindAudio, "", "")
 		msg.Forwarded = audio.GetContextInfo().GetIsForwarded()
 		return msg, true
+	case raw.GetStickerMessage() != nil:
+		st := raw.GetStickerMessage()
+		msg.Kind = MessageKindSticker
+		msg.MimeType = st.GetMimetype()
+		msg.Text = mediaDisplayText(MessageKindSticker, "", "")
+		msg.Forwarded = st.GetContextInfo().GetIsForwarded()
+		return msg, true
 	case raw.GetDocumentMessage() != nil:
 		doc := raw.GetDocumentMessage()
 		msg.Kind = MessageKindDocument
@@ -1461,11 +1702,11 @@ func (eh *eventHandler) messageFromInfoBase(info types.MessageInfo, raw *waProto
 
 func (eh *eventHandler) contactForMessage(info types.MessageInfo) (string, string, string) {
 	if info.IsGroup {
-		id := info.Sender.String()
-		return id, eh.getContactName(info.Sender), eh.getContactShort(info.Sender)
+		sender := eh.sm.canonical(info.Sender)
+		return sender.String(), eh.getContactName(sender), eh.getContactShort(sender)
 	}
-	id := info.Chat.String()
-	chat := info.Chat
+	chat := eh.sm.canonical(info.Chat)
+	id := chat.String()
 	return id, eh.getContactName(chat), eh.getContactShort(chat)
 }
 
@@ -1507,10 +1748,6 @@ func (eh *eventHandler) getContactShort(jid types.JID) string {
 }
 
 func (sm *SessionManager) downloadMessage(msg Message, preview bool) (string, error) {
-	if sm.client == nil || !sm.client.IsConnected() {
-		return "", errors.New("not connected to WhatsApp")
-	}
-
 	downloadable, err := downloadableFromMessage(msg)
 	if err != nil {
 		return "", err
@@ -1527,7 +1764,10 @@ func (sm *SessionManager) downloadMessage(msg Message, preview bool) (string, er
 	fileName := downloadFileName(msg)
 	fullPath := filepath.Join(baseDir, fileName)
 	if _, err = os.Stat(fullPath); err == nil {
-		return fullPath, nil
+		return fullPath, nil // already downloaded: works offline too
+	}
+	if sm.client == nil || !sm.client.IsConnected() {
+		return "", errors.New("not connected to WhatsApp")
 	}
 
 	data, err := sm.client.Download(context.Background(), downloadable)
@@ -1559,6 +1799,10 @@ func downloadableFromMessage(msg Message) (whatsmeow.DownloadableMessage, error)
 		}
 	case MessageKindDocument:
 		if media := msg.RawMessage.GetDocumentMessage(); media != nil {
+			return media, nil
+		}
+	case MessageKindSticker:
+		if media := msg.RawMessage.GetStickerMessage(); media != nil {
 			return media, nil
 		}
 	}
@@ -1603,6 +1847,17 @@ func stripMimeParams(value string) string {
 	return value
 }
 
+// Go lists a type's extensions alphabetically, which gives JPEGs ".jfif" (a
+// type macOS can't open) and MP4s ".m4v"; these are the usual ones
+var preferredExt = map[string]string{
+	"image/jpeg":      ".jpg",
+	"video/mp4":       ".mp4",
+	"video/quicktime": ".mov",
+	"audio/ogg":       ".ogg",
+	"audio/mpeg":      ".mp3",
+	"audio/mp4":       ".m4a",
+}
+
 func downloadFileName(msg Message) string {
 	if msg.FileName != "" {
 		safeName := path.Base(strings.ReplaceAll(msg.FileName, "\\", "/"))
@@ -1611,7 +1866,9 @@ func downloadFileName(msg Message) string {
 		}
 	}
 	ext := ""
-	if msg.MimeType != "" {
+	if e, ok := preferredExt[strings.TrimSpace(strings.Split(msg.MimeType, ";")[0])]; ok {
+		ext = e
+	} else if msg.MimeType != "" {
 		if exts, err := mime.ExtensionsByType(msg.MimeType); err == nil && len(exts) > 0 {
 			ext = exts[0]
 		}
@@ -1656,6 +1913,8 @@ func mediaDisplayText(kind MessageKind, fileName, caption string) string {
 		label = "[AUDIO]"
 	case MessageKindDocument:
 		label = "[DOCUMENT]"
+	case MessageKindSticker:
+		label = "[STICKER]"
 	}
 	parts := []string{label}
 	if fileName != "" && kind == MessageKindDocument {
@@ -1665,4 +1924,125 @@ func mediaDisplayText(kind MessageKind, fileName, caption string) string {
 		parts = append(parts, caption)
 	}
 	return strings.Join(parts, " ")
+}
+
+// re-reads a contact whose name changed (renamed in your address book, or a
+// new push name) and updates the chat list and messages
+func (eh *eventHandler) contactChanged(jid types.JID) {
+	jid = jid.ToNonAD()
+	id := eh.sm.canonical(jid).String()
+	c := Contact{Id: id}
+	if eh.sm.client != nil && eh.sm.client.Store != nil && eh.sm.client.Store.Contacts != nil {
+		info, err := eh.sm.client.Store.Contacts.GetContact(context.Background(), jid)
+		if err == nil && info.Found {
+			c.Short = info.PushName
+			c.Name = info.FullName
+			if c.Name == "" {
+				c.Name = info.FirstName
+			}
+			if c.Name == "" {
+				c.Name = info.PushName
+			}
+			if c.Name == "" {
+				c.Name = info.BusinessName
+			}
+		}
+	}
+	if c.Name == "" {
+		c.Name = jid.User
+	}
+	eh.sm.db.SetContact(c)
+	if eh.sm.db.RefreshContactNames(id) {
+		eh.sm.refreshNames()
+	}
+}
+
+// redraws the chat list and the open chat after names changed; many renames
+// can arrive at once (a full contact sync), so it is batched
+var namesRedraw sync.Mutex
+var namesRedrawPending bool
+
+func (sm *SessionManager) refreshNames() {
+	namesRedraw.Lock()
+	defer namesRedraw.Unlock()
+	if namesRedrawPending {
+		return
+	}
+	namesRedrawPending = true
+	time.AfterFunc(300*time.Millisecond, func() {
+		namesRedraw.Lock()
+		namesRedrawPending = false
+		namesRedraw.Unlock()
+		sm.uiHandler.SetChats(sm.db.GetChatIds())
+		if r := sm.receiver(); r != "" {
+			sm.uiHandler.NewScreen(sm.getMessages(r))
+		}
+	})
+}
+
+// channels (newsletters) you follow: their names, so the list doesn't show
+// their numeric ids
+func (sm *SessionManager) loadChannels() {
+	list, err := sm.client.GetSubscribedNewsletters(context.Background())
+	if err != nil {
+		debugLog("channels: %v", err)
+		return
+	}
+	changed := false
+	for _, n := range list {
+		if n == nil || n.ThreadMeta.Name.Text == "" {
+			continue
+		}
+		id, name := n.ID.String(), n.ThreadMeta.Name.Text
+		sm.db.SetContact(Contact{Id: id, Name: name, Short: name})
+		sm.db.AddChat(Chat{Id: id, Name: name})
+		sm.db.SetChatName(id, name)
+		changed = sm.db.RefreshContactNames(id) || changed
+	}
+	sm.uiHandler.SetChats(sm.db.GetChatIds())
+	if changed {
+		sm.refreshNames()
+	}
+}
+
+// channels have no history sync: their latest posts are fetched directly
+func (sm *SessionManager) fetchChannel(id string, count int) {
+	if sm.client == nil || !sm.client.IsConnected() {
+		return
+	}
+	jid, err := types.ParseJID(id)
+	if err != nil {
+		return
+	}
+	if count > 100 {
+		count = 100
+	}
+	posts, err := sm.client.GetNewsletterMessages(context.Background(), jid, &whatsmeow.GetNewsletterMessagesParams{Count: count})
+	if err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("couldn't load the channel: %v", err))
+		return
+	}
+	added := 0
+	for _, p := range posts {
+		if p == nil || p.Message == nil {
+			continue
+		}
+		info := types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: jid, Sender: jid},
+			ID:            p.MessageID,
+			ServerID:      p.MessageServerID,
+			Timestamp:     p.Timestamp,
+		}
+		msg, ok := sm.eventHandler.messageFromInfo(info, p.Message)
+		if !ok {
+			continue
+		}
+		if sm.db.AddMessage(msg, false) {
+			added++
+		}
+	}
+	if added > 0 && sm.receiver() == id {
+		sm.uiHandler.NewScreen(sm.getMessages(id))
+	}
+	sm.uiHandler.SetChats(sm.db.GetChatIds())
 }

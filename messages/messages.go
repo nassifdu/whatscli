@@ -17,6 +17,8 @@ type UiMessageHandler interface {
 	PrintFile(string)
 	SetStatus(SessionStatus)
 	OpenFile(string)
+	PlayAudio(Message, string)
+	StickerReady(chatId string)
 	GetWriter() io.Writer
 }
 
@@ -56,6 +58,7 @@ const (
 	MessageKindVideo    MessageKind = "video"
 	MessageKindAudio    MessageKind = "audio"
 	MessageKindDocument MessageKind = "document"
+	MessageKindSticker  MessageKind = "sticker"
 	MessageKindUnknown  MessageKind = "unknown"
 )
 
@@ -83,6 +86,8 @@ type Message struct {
 	QuotedSender string
 	QuotedName   string
 	QuotedText   string
+	// emoji reactions: reactor ("me" or their JID) -> emoji
+	Reactions map[string]string
 }
 
 // MessageStatus follows WhatsApp's WebMessageInfo.Status numbering.
@@ -103,11 +108,18 @@ type Chat struct {
 	IsGroup bool
 	Name    string
 	Unread  int
+	// communities: the community itself, or the community a group is in
+	IsCommunity bool
+	Parent      string
 	//TODO: convert to uint64
 	LastMessage int64
 	// filled by GetChatIds for the chat list, not stored
 	Preview       string
 	PreviewFromMe bool
+	// a contact with a status you haven't seen (last 24h); for the status
+	// feed itself, who posted the unseen ones
+	HasStatus  bool
+	StatusFrom []string
 }
 
 type Contact struct {

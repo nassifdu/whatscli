@@ -3,14 +3,22 @@
 > **This is a fork of [normen/whatscli](https://github.com/normen/whatscli)** with the following changes:
 >
 > - Rebuilt against the latest `whatsmeow`, which fixes the `err-client-outdated` login error
+> - Chats are split into Contacts, Groups, Channels and Status tabs in the header, under a wordmark in the theme's green. Ctrl+T cycles them (`next_tab` / `prev_tab` under `[keymap]`); 1-4 or ←/→ switch them from the chat list, or click one. Communities count as groups, broadcast lists as contacts. The tab you were on is remembered (`tab` under `[ui]`); `brand` under `[colors]` changes the wordmark colour
 > - Redesigned UI in the style of agent CLIs like OpenCode: no boxes, the terminal's own (transparent) background, grouped messages with day separators, your messages in tinted panels with an accent bar, chat list with previews and unread badges, a panel input with the chat (or reply) shown under it, and a key-hint footer
-> - Delivery receipts next to your messages (sent, delivered, read), one column wide; pick the symbols with `/receipts <name>` (`circles`, `checks`, `dots`, `arrows`, `ticks`)
+> - Optional delivery receipts next to your messages (sent, delivered, read), off by default; pick a style with `/receipts <name>` (`off`, `circles`, `checks`, `dots`, `arrows`, `ticks`)
 > - Replies: select a message with Ctrl+W, press `r`, type and send (Esc cancels); quoted replies show the quoted line. Delete-for-everyone moved to `x`
 > - Fixes rows shifting and stray characters left by emoji with a variation selector (and Ctrl+L redraws the screen); command output no longer loses its blank line or indent
 > - Themes: `miasma` (default), `catppuccin`, `everforest`, `gruvbox`, `nord`, `rose-pine`, `tokyo-night` and `terminal` (follows your terminal's ANSI colours). Pick one with `/theme <name>` (saved) or `theme` under `[ui]`; `transparent = false` paints the theme's background; any `[colors]` key overrides the theme
 > - Message history is saved locally (`messages.db` in the config folder) instead of being lost on exit; opening a chat with few messages fetches older ones from the phone automatically; new device links request the full history (`history_sync_days`, default 365)
 > - Multi-line input box (Option+Enter or Ctrl+J for a new line, Up/Down move within it); Tab / Shift+Tab switch chats; Shift+Up/Down scroll history
-> - Mouse capture is off by default so the terminal can select and copy text (`/mouse` or `mouse = true` under `[ui]` to toggle)
+> - Mouse support, on by default: click a chat to open it, click a message to select it (its keys show under the input), double-click to open an attachment or play a voice note, scroll with the wheel. Hold Option (macOS) or Shift to select text with the terminal; `/mouse` turns it off (saved)
+> - Emoji reactions: shown under the message they react to (yours in the accent colour). Select a message and press `e`, then `1`-`6` for 👍 ❤️ 😂 😮 😢 🙏 or type any emoji and press Enter (Enter on nothing removes yours)
+> - Stickers are drawn in the chat with half-block characters (`sticker_size` columns wide under `[ui]`, 24 by default, 0 for just a label); ffmpeg decodes them, animated ones show their first frame
+> - Replies: the quoted line and the reply are joined with │ and └
+> - Help, command output and errors appear in callouts with a thin bar on the left, separate from messages
+> - On macOS, videos open in QuickTime Player instead of the TV app
+> - Voice notes show their waveform (in braille) and length; while one plays the played part fills in and the time counts up, and the next voice note in the chat plays after it. Click anywhere on a waveform to play from there; `>` on a selected voice note cycles 1×, 1.5× and 2× (`message_speed` under `[keymap]`; seeking and speed need ffplay or mpv)
+> - Audio and voice notes play in the background (`o` or double-click; again to stop, or `/stop`) with mpv, ffplay, paplay/aplay or afplay, whichever is installed first, instead of opening another app. Set `audio_command` under `[general]` to pick a player. Downloaded attachments open without a connection
 > - Much faster loading: cached contact lookups, batched redraws and chat-list rebuilds, SQLite WAL
 > - Opening big groups no longer freezes the UI: chat switching is non-blocking and only the latest 500 messages render (`max_display_messages` under `[general]`)
 > - Panics are caught and written to `crash.log` in the config folder; reconnecting no longer leaves a stale connection running
@@ -95,11 +103,19 @@ When paths are given for commands you don't need to surround the path in quotes,
 
 When pressing `Ctrl-w` (default mapping) you enter "message selection mode" which allows selecting a single message and performing operations on them. For example pressing `o` while a message is selected allows opening any attachments through an external application.
 
+#### Status
+
+Statuses from the last 24 hours are in the **Status** entry pinned to the top of the chat list (a green count shows how many you haven't seen; contacts with one get a green dot). It opens a feed, new ones first. Select a status with `Ctrl-w`, then `o` opens it and `r` replies in that person's chat. Viewing statuses doesn't tell the people who posted them.
+
+#### Read receipts
+
+Opening a chat does not mark it as read, so nobody sees blue ticks until you choose to: press `Ctrl-n` (default mapping) or type `/read` to mark the open chat read. Chats you read on your phone clear here too.
+
 #### Image display
 
 You can display images in whatscli using external programs that convert the image to UTF characters. I found that `jp2a` works well for jpeg images, it is available through package managers on most systems. However the "image quality" leaves a lot to be desired. The [PIXterm](https://github.com/eliukblau/pixterm) app allows displaying true-color versions of the images which are quite recognizable already.
 
-To configure the used command and its parameters edit the `show_command` parameter in `whatscli.config`, see `/help` for the config file location.
+If the configured program isn't installed, `s` draws the image itself in colour blocks. To configure the used command and its parameters edit the `show_command` parameter in `whatscli.config`, see `/help` for the config file location.
 
 #### Copy-Pasting User IDs
 

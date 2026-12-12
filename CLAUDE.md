@@ -1,0 +1,30 @@
+# whatscli
+
+Fork of normen/whatscli: a terminal WhatsApp client in Go on whatsmeow, with a tview/tcell UI.
+
+## Working agreement
+
+- **The user makes the visual choices.** For any UI change, first come up with ideas and alternatives, mock them up (a page the user can look at, using the real theme colours), and wait for a pick. Implement only after that.
+- Keep the README's fork changelog up to date when behaviour or UI changes.
+
+## Build and test
+
+- Install: `go build -o ~/.local/bin/whatscli .`
+- Test: `go test ./...`
+- Config: `~/Library/Application Support/whatscli/whatscli.config` (adrg/xdg). Set `XDG_CONFIG_HOME` to a temp dir for isolated runs.
+- Without a saved session the app blocks at the QR login, so the command loop does not run offline.
+
+## Layout
+
+- `main.go`: tview layout (header, chat list, rule, messages, input panel, footer), key handling, commands.
+- `render.go`: text rendering for messages, chat names and subtitles, help callouts.
+- `mouse.go`, `audio.go`, `image.go`, `sticker.go`, `status.go`: the features their names say.
+- `messages/`: session manager (whatsmeow), SQLite storage, LID to phone-number chat merging.
+- `config/`: settings and themes. Colours come from `config.T` (Fg, Muted, Subtle, Accent, Accent2, Unread, Ok, Err, Panel); never hard-code colours.
+- `third_party/uniseg`: patched rivo/uniseg, wired in with a go.mod replace.
+
+## Gotchas
+
+- tview calls a widget's SetMouseCapture before checking the event is inside it: every capture must check InRect.
+- tview measures widths with uniseg, tcell with go-runewidth. Flags, standalone zero-width characters and some symbols disagree and shift rows. Pass display text through `clean()`.
+- Chat kinds come from the JID: `@g.us` group (IsCommunity for communities), `@newsletter` channel, `@broadcast` broadcast list, `status@broadcast` the status feed, otherwise a contact.

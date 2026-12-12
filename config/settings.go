@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"path/filepath"
 
 	"github.com/adrg/xdg"
 	"gopkg.in/ini.v1"
@@ -24,6 +25,7 @@ type General struct {
 	PreviewPath         string
 	CmdPrefix           string
 	ShowCommand         string
+	AudioCommand        string
 	EnableNotifications bool
 	UseTerminalBell     bool
 	NotificationTimeout int64
@@ -53,15 +55,25 @@ type Keymap struct {
 	MessageInfo     string
 	MessageRevoke   string
 	MessageReply    string
+	MessageReact    string
+	MessageSpeed    string
 	Redraw          string
+	NextTab         string
+	PrevTab         string
 }
 
 type Ui struct {
 	ChatSidebarWidth int
 	Mouse            bool
+	StickerSize      int
+	Stickers         bool
+	Images           bool
+	ImageWidth       int
+	ImageHeight      int
 	Theme            string
 	Receipts         string
 	Transparent      bool
+	Tab              string
 }
 
 type Colors struct {
@@ -79,14 +91,16 @@ type Colors struct {
 	UnreadCount     string
 	Positive        string
 	Negative        string
+	Brand           string
 }
 
 var Config = IniFile{
 	&General{
 		DownloadPath:        GetHomeDir() + "Downloads",
-		PreviewPath:         GetHomeDir() + "Downloads",
+		PreviewPath:         GetPreviewDir(),
 		CmdPrefix:           "/",
 		ShowCommand:         "jp2a --color",
+		AudioCommand:        "",
 		EnableNotifications: false,
 		UseTerminalBell:     false,
 		NotificationTimeout: 60,
@@ -114,15 +128,25 @@ var Config = IniFile{
 		MessageUrl:      "u",
 		MessageRevoke:   "x",
 		MessageReply:    "r",
+		MessageReact:    "e",
+		MessageSpeed:    ">",
 		Redraw:          "Ctrl+l",
+		NextTab:         "Ctrl+t",
+		PrevTab:         "",
 		MessageShow:     "s",
 	},
 	&Ui{
 		ChatSidebarWidth: 32,
-		Mouse:            false,
+		Mouse:            true,
+		StickerSize:      24,
+		Stickers:         true,
+		Images:           true,
+		ImageWidth:       32,
+		ImageHeight:      12,
 		Theme:            "miasma",
-		Receipts:         "circles",
+		Receipts:         "off",
 		Transparent:      true,
+		Tab:              "contacts",
 	},
 	// all empty: colours come from ui.theme; set any of these to override it
 	&Colors{},
@@ -182,6 +206,14 @@ func GetCrashLogPath() string {
 }
 
 // path of the local message history
+// folder for downloaded stickers (shown in the chat)
+func GetStickerDir() string {
+	if p, err := xdg.CacheFile("whatscli/stickers/x"); err == nil {
+		return filepath.Dir(p)
+	}
+	return GetHomeDir() + ".whatscli-stickers"
+}
+
 func GetMessagesFilePath() string {
 	if p, err := xdg.ConfigFile("whatscli/messages.db"); err == nil {
 		return p
@@ -205,4 +237,12 @@ func GetHomeDir() string {
 		return usr.HomeDir + string(os.PathSeparator)
 	}
 	return string(os.PathSeparator)
+}
+
+// files o and s open but don't keep (d saves to download_path instead)
+func GetPreviewDir() string {
+	if p, err := xdg.CacheFile("whatscli/previews/x"); err == nil {
+		return filepath.Dir(p)
+	}
+	return GetHomeDir() + ".whatscli-previews"
 }
