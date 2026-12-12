@@ -165,10 +165,13 @@ func stripTags(s string) string {
 	return b.String()
 }
 
-// refills the chat list with the active tab's chats
-func rebuildChatList() {
+// refills the chat list with the active tab's chats. keepScroll keeps the
+// list where it was scrolled to (new messages reorder it); otherwise it starts
+// at the top, scrolled to the open chat
+func rebuildChatList(keepScroll bool) {
 	rebuildingChats = true
 	defer func() { rebuildingChats = false }()
+	offset, _ := chatList.GetOffset()
 	items := make([]messages.Chat, 0, len(allChats))
 	for _, c := range allChats {
 		if chatTab(c) == activeTab {
@@ -188,7 +191,65 @@ func rebuildChatList() {
 	if sel >= 0 {
 		chatList.SetCurrentItem(sel)
 	}
+	if keepScroll {
+		scrollChatList(offset)
+	} else {
+		chatList.SetOffset(0, 0)
+	}
 	updateHeader()
+}
+
+// the chats that fit in the list (two rows each)
+func visibleChats() int {
+	_, _, _, h := chatList.GetInnerRect()
+	if h < 2 {
+		return 1
+	}
+	return h / 2
+}
+
+// scrolls the list so offset is its first chat. tview scrolls back to the
+// list's current item whenever it draws, so that item (which is not shown:
+// the open chat is the tinted row) moves into view too, without opening it
+func scrollChatList(offset int) {
+	vis := visibleChats()
+	maxOff := chatList.GetItemCount() - vis
+	if offset > maxOff {
+		offset = maxOff
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	chatList.SetOffset(offset, 0)
+	cur := chatList.GetCurrentItem()
+	switch {
+	case cur < offset:
+		setListItemQuietly(offset)
+	case cur > offset+vis-1:
+		setListItemQuietly(offset + vis - 1)
+	}
+}
+
+// while set, the list's changed callback does not open the chat it moved to
+var chatQuietMove bool
+
+func setListItemQuietly(i int) {
+	chatQuietMove = true
+	chatList.SetCurrentItem(i)
+	chatQuietMove = false
+}
+
+// puts the list's current item back on the open chat (after scrolling moved
+// it), so keys move from the open chat
+func syncListToOpenChat() {
+	for i, c := range chatItems {
+		if c.Id == currentReceiver.Id {
+			if chatList.GetCurrentItem() != i {
+				setListItemQuietly(i)
+			}
+			return
+		}
+	}
 }
 
 // shows another tab and opens the chat last open there (or its first one)
@@ -198,7 +259,7 @@ func setTab(tab int) {
 		return
 	}
 	activeTab = tab
-	rebuildChatList()
+	rebuildChatList(false)
 	if len(chatItems) > 0 && chatTab(currentReceiver) != tab {
 		next := chatItems[0]
 		for _, c := range chatItems {
@@ -225,6 +286,9 @@ func handlePrevTab(ev *tcell.EventKey) *tcell.EventKey {
 // 1-4 and left/right switch tabs while the chat list has focus
 func handleChatListTabKeys(ev *tcell.EventKey) *tcell.EventKey {
 	switch ev.Key() {
+	case tcell.KeyEscape:
+		app.SetFocus(textInput)
+		return nil
 	case tcell.KeyLeft:
 		setTab(activeTab - 1)
 		return nil

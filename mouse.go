@@ -21,7 +21,21 @@ import (
 // every capture checks its own rectangle first.
 func setupMouse() {
 	chatList.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
-		if action == tview.MouseLeftClick && chatList.InRect(event.Position()) {
+		if !chatList.InRect(event.Position()) {
+			return action, event
+		}
+		// the wheel scrolls the list freely, away from the open chat
+		if action == tview.MouseScrollUp || action == tview.MouseScrollDown {
+			offset, _ := chatList.GetOffset()
+			if action == tview.MouseScrollUp {
+				offset--
+			} else {
+				offset++
+			}
+			scrollChatList(offset)
+			return tview.MouseConsumed, nil
+		}
+		if action == tview.MouseLeftClick {
 			// after the list has handled the click (and taken focus)
 			go app.QueueUpdateDraw(func() {
 				ResetMsgSelection()

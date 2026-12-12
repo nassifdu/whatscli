@@ -9,7 +9,7 @@ Fork of normen/whatscli: a terminal WhatsApp client in Go on whatsmeow, with a t
 
 ## Build and test
 
-- Install: `go build -o ~/.local/bin/whatscli .`
+- Install: `go build -o ~/.local/bin/whatscli .` (or `./install.sh`, which is also what the README's `curl | bash` one-liner runs; keep it working on a fresh macOS/Linux machine)
 - Test: `go test ./...`
 - Config: `~/Library/Application Support/whatscli/whatscli.config` (adrg/xdg). Set `XDG_CONFIG_HOME` to a temp dir for isolated runs.
 - Without a saved session the app blocks at the QR login, so the command loop does not run offline.

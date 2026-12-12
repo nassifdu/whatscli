@@ -93,3 +93,4 @@ func TestMarkChatReadUntil(t *testing.T) {
 		t.Fatalf("listed message still unread: chat=%d", md.chats[c].Unread)
 	}
 }
+

@@ -304,15 +304,21 @@ func (md *MessageDatabase) MarkChatReadUntil(chatID string, ids []string, ts uin
 			ts = m.Timestamp
 		}
 	}
+	listed := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		listed[id] = true
+	}
+	return md.markReadUntilLocked(chatID, ts, listed)
+}
+
+// marks chatID's messages up to ts (and those listed) read and recounts the
+// chat's unread badge; the caller holds messageLock
+func (md *MessageDatabase) markReadUntilLocked(chatID string, ts uint64, listed map[string]bool) bool {
 	if md.readUntil == nil {
 		md.readUntil = make(map[string]uint64)
 	}
 	if ts > md.readUntil[chatID] {
 		md.readUntil[chatID] = ts
-	}
-	listed := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		listed[id] = true
 	}
 	changed := false
 	left := 0
@@ -343,6 +349,14 @@ func (md *MessageDatabase) MarkChatReadUntil(chatID string, ids []string, ts uin
 	}
 	md.chatLock.Unlock()
 	return changed
+}
+
+// HasChat reports whether a chat with this id is stored
+func (md *MessageDatabase) HasChat(id string) bool {
+	md.chatLock.RLock()
+	defer md.chatLock.RUnlock()
+	_, ok := md.chats[id]
+	return ok
 }
 
 // MarkChatUnread gives a chat marked unread on another device a badge (the

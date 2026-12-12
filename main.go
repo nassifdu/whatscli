@@ -477,7 +477,7 @@ func makeChatList() *tview.List {
 	chatList.SetUseStyleTags(true, true)
 	chatList.SetBorderPadding(0, 0, 1, 1)
 	chatList.SetChangedFunc(func(index int, _ string, _ string, _ rune) {
-		if rebuildingChats || index < 0 || index >= len(chatItems) {
+		if rebuildingChats || chatQuietMove || index < 0 || index >= len(chatItems) {
 			return
 		}
 		if chatItems[index].Id != currentReceiver.Id {
@@ -485,10 +485,12 @@ func makeChatList() *tview.List {
 		}
 	})
 	// enter or a click on the highlighted chat (e.g. the first one at start)
+	// enter opens the highlighted chat and goes back to typing
 	chatList.SetSelectedFunc(func(index int, _ string, _ string, _ rune) {
 		if index >= 0 && index < len(chatItems) && chatItems[index].Id != currentReceiver.Id {
 			SetDisplayedChat(chatItems[index])
 		}
+		app.SetFocus(textInput)
 	})
 	return chatList
 }
@@ -579,9 +581,12 @@ func handleFocusInput(ev *tcell.EventKey) *tcell.EventKey {
 	return nil
 }
 
+// toggles between the chat list and the input
 func handleFocusContacts(ev *tcell.EventKey) *tcell.EventKey {
 	ResetMsgSelection()
-	if !chatList.HasFocus() {
+	if chatList.HasFocus() {
+		app.SetFocus(textInput)
+	} else {
 		app.SetFocus(chatList)
 	}
 	return nil
@@ -601,6 +606,7 @@ func handleChatMove(key tcell.Key) func(ev *tcell.EventKey) *tcell.EventKey {
 			}
 			return nil
 		}
+		syncListToOpenChat()
 		if handler := chatList.InputHandler(); handler != nil {
 			handler(tcell.NewEventKey(key, 0, tcell.ModNone), func(p tview.Primitive) {})
 		}
@@ -956,7 +962,7 @@ func PrintHelp() {
 		{"shift+↑ ↓, pgup/pgdn", "scroll the chat"},
 		{keyLabel(k.CommandBacklog), "load older messages"},
 		{keyLabel(k.CommandRead), "mark the chat read (sends blue ticks)"},
-		{keyLabel(k.FocusChats), "focus the chat list"},
+		{keyLabel(k.FocusChats), "chat list ↔ input (enter or esc in the list: back to typing)"},
 		{keyLabel(k.FocusMessages), "select a message (reply, open, …)"},
 		{keyLabel(k.Redraw), "redraw the screen"},
 		{keyLabel(k.CommandQuit), "quit"},
@@ -1371,7 +1377,7 @@ func SetDisplayedChat(wid messages.Chat) {
 	tabLast[chatTab(wid)] = wid.Id
 	if t := chatTab(wid); t != activeTab && wid.Id != "" {
 		activeTab = t
-		rebuildChatList()
+		rebuildChatList(false)
 	}
 	app.Sync() // repaint fully: clears anything a wide character left behind
 	textView.Highlight()
@@ -1535,7 +1541,7 @@ func (u UiHandler) applyChats(ids []messages.Chat) {
 				currentReceiver = c
 			}
 		}
-		rebuildChatList()
+		rebuildChatList(true)
 	})
 }
 

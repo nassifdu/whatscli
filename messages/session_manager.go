@@ -1310,7 +1310,16 @@ func (eh *eventHandler) Handle(evt interface{}) {
 		if len(per) > 15 {
 			per = per[:15]
 		}
-		debugLog("HistorySync type=%v chunk=%d progress=%d convs=%d msgs=%d perConv=%v", hs.Data.GetSyncType(), hs.Data.GetChunkOrder(), hs.Data.GetProgress(), len(hs.Data.GetConversations()), total, per)
+		withCount, unread := 0, 0
+		for _, c := range hs.Data.GetConversations() {
+			if c.UnreadCount != nil {
+				withCount++
+			}
+			if c.GetUnreadCount() > 0 || c.GetMarkedAsUnread() {
+				unread++
+			}
+		}
+		debugLog("HistorySync type=%v chunk=%d progress=%d convs=%d msgs=%d unreadCountSet=%d unread=%d perConv=%v", hs.Data.GetSyncType(), hs.Data.GetChunkOrder(), hs.Data.GetProgress(), len(hs.Data.GetConversations()), total, withCount, unread, per)
 	} else {
 		debugLog("event %T", evt)
 	}
@@ -1320,6 +1329,8 @@ func (eh *eventHandler) Handle(evt interface{}) {
 	case *events.HistorySync:
 		eh.handleHistorySync(v)
 	case *events.Receipt:
+		debugLog("receipt type=%q fromMe=%v chat=%s canonical=%s sender=%s msgSender=%s ids=%d t=%s",
+			v.Type, v.IsFromMe, v.Chat, eh.sm.canonical(v.Chat), v.Sender, v.MessageSender, len(v.MessageIDs), v.Timestamp.Format(time.RFC3339))
 		eh.handleReceipt(v)
 	case *events.Contact:
 		eh.contactChanged(v.JID)
@@ -1334,6 +1345,7 @@ func (eh *eventHandler) Handle(evt interface{}) {
 	case *events.MarkChatAsRead:
 		// read (or marked unread) on another device
 		chat := eh.sm.canonical(v.JID).String()
+		debugLog("mark-chat-as-read jid=%s canonical=%s read=%v fullSync=%v", v.JID, chat, v.Action.GetRead(), v.FromFullSync)
 		if v.Action.GetRead() {
 			eh.sm.db.MarkChatRead(chat)
 		} else {
@@ -1343,6 +1355,8 @@ func (eh *eventHandler) Handle(evt interface{}) {
 		if chat == eh.sm.receiver() {
 			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(chat))
 		}
+	case *events.OfflineSyncPreview:
+		debugLog("offline sync preview: total=%d messages=%d receipts=%d notifications=%d", v.Total, v.Messages, v.Receipts, v.Notifications)
 	case *events.Connected:
 		eh.sm.sendStatus(true)
 	case *events.Disconnected:
@@ -1440,6 +1454,7 @@ func (eh *eventHandler) readElsewhere(evt *events.Receipt) {
 			ids[i] = string(id)
 		}
 		if !eh.sm.db.MarkChatReadUntil(chat, ids, uint64(evt.Timestamp.Unix())) {
+			debugLog("read elsewhere: nothing to clear in %s (known chat: %v)", chat, eh.sm.db.HasChat(chat))
 			return
 		}
 	}
