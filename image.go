@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 
 	"github.com/normen/whatscli/config"
 	"github.com/normen/whatscli/messages"
@@ -19,6 +20,9 @@ import (
 // message carries (nothing is downloaded), fitted into a fixed box of
 // ui.image_width columns by ui.image_height rows and drawn with half blocks
 // like stickers. o still opens the full image.
+//
+// With Kitty graphics the box shows the photo itself: the thumbnail first,
+// the full one once the session manager has fetched it.
 
 var imageCache sync.Map // id+box -> *stickerPixels
 
@@ -33,6 +37,9 @@ func imageArt(msg *messages.Message, maxWidth int) string {
 	}
 	if boxW < 8 {
 		return ""
+	}
+	if kitty.on {
+		return kittyPhoto(msg, boxW, ui.ImageHeight)
 	}
 	key := fmt.Sprintf("%s@%dx%d", msg.Id, boxW, boxH)
 	if v, ok := imageCache.Load(key); ok {
@@ -58,6 +65,84 @@ func imageArt(msg *messages.Message, maxWidth int) string {
 		return ""
 	}
 	return halfBlocks(px, msg.FromMe)
+}
+
+func kittyPhoto(msg *messages.Message, cols, rows int) string {
+	raw := msg.Proto()
+	photo := raw.GetImageMessage()
+	thumb := photo.GetJPEGThumbnail()
+	if photo == nil {
+		thumb = raw.GetVideoMessage().GetJPEGThumbnail()
+	}
+	path := messages.PhotoPath(msg.Id)
+	_, err := os.Stat(path)
+	have := photo != nil && err == nil
+	if photo != nil && !have && !photo.GetViewOnce() {
+		sessionManager.FetchPhoto(msg.Id, msg.ChatId)
+	}
+	if !have && len(thumb) == 0 {
+		return "" // its label, until the photo is there
+	}
+	w, h := int(photo.GetWidth()), int(photo.GetHeight())
+	if w == 0 || h == 0 {
+		size, _, err := image.DecodeConfig(bytes.NewReader(thumb))
+		if err != nil && have {
+			size, err = imageFileSize(path)
+		}
+		if err != nil {
+			return ""
+		}
+		w, h = size.Width, size.Height
+	}
+	cols, rows = kitty.box(w, h, cols, rows)
+	return kitty.art(fmt.Sprintf("%s@%dx%d", msg.Id, cols, rows), cols, rows, msg.FromMe, func() (image.Image, error) {
+		if photo != nil {
+			if img, err := decodeFile(path); err == nil {
+				now := time.Now()
+				os.Chtimes(path, now, now) // the cache drops the ones not shown for longest
+				return img, nil
+			}
+		}
+		img, _, err := image.Decode(bytes.NewReader(thumb))
+		return img, err
+	})
+}
+
+func imageFileSize(path string) (image.Config, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return image.Config{}, err
+	}
+	defer f.Close()
+	size, _, err := image.DecodeConfig(f)
+	return size, err
+}
+
+func decodeFile(path string) (image.Image, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	img, _, err := image.Decode(f)
+	return img, err
+}
+
+// a downloaded image as big as the message pane allows, with Kitty graphics;
+// "" when they are off or it can't be decoded
+func kittyFileArt(path string) string {
+	if !kitty.on {
+		return ""
+	}
+	size, err := imageFileSize(path)
+	if err != nil {
+		return ""
+	}
+	_, _, w, h := textView.GetInnerRect()
+	cols, rows := kitty.box(size.Width, size.Height, w-2, h-2)
+	return kitty.art(fmt.Sprintf("file:%s@%dx%d", path, cols, rows), cols, rows, false, func() (image.Image, error) {
+		return decodeFile(path)
+	})
 }
 
 // scales img to fit in boxW x boxH pixels (keeping its shape) by averaging
@@ -115,12 +200,7 @@ func commandExists(name string) bool {
 // draws a downloaded image as big as the message pane allows (s, when no
 // show_command is installed)
 func fullImageArt(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	img, _, err := image.Decode(f)
+	img, err := decodeFile(path)
 	if err != nil {
 		return "", fmt.Errorf("can't draw this image: %v", err)
 	}

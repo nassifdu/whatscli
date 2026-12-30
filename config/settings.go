@@ -70,6 +70,8 @@ type Ui struct {
 	Images           bool
 	ImageWidth       int
 	ImageHeight      int
+	Graphics         string // auto, kitty or blocks
+	PhotoCacheMb     int
 	Theme            string
 	Receipts         string
 	Transparent      bool
@@ -143,6 +145,8 @@ var Config = IniFile{
 		Images:           true,
 		ImageWidth:       32,
 		ImageHeight:      12,
+		Graphics:         "auto",
+		PhotoCacheMb:     200,
 		Theme:            "miasma",
 		Receipts:         "off",
 		Transparent:      true,
@@ -203,6 +207,14 @@ func GetCrashLogPath() string {
 		return p
 	}
 	return GetHomeDir() + ".whatscli.crash.log"
+}
+
+// folder for the photos fetched for display (capped at ui.photo_cache_mb)
+func GetPhotoDir() string {
+	if p, err := xdg.CacheFile("whatscli/photos/x"); err == nil {
+		return filepath.Dir(p)
+	}
+	return GetHomeDir() + ".whatscli-photos"
 }
 
 // path of the local message history

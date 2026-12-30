@@ -20,6 +20,7 @@ type UiMessageHandler interface {
 	OpenFile(string)
 	PlayAudio(Message, string)
 	StickerReady(chatId string)
+	PhotoReady(id, chatId string)
 	// whether whatscli is loading anything (connecting, syncing, downloading)
 	SetBusy(bool)
 	GetWriter() io.Writer

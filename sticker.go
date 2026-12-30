@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"image"
 	"os"
 	"os/exec"
 	"strings"
@@ -42,7 +44,7 @@ func stickerArt(msg *messages.Message, maxWidth int) string {
 	if size < 8 {
 		return ""
 	}
-	if v, ok := stickerCache.Load(msg.Id); ok {
+	if v, ok := stickerCache.Load(msg.Id); ok && !kitty.on {
 		px := v.(*stickerPixels)
 		if px.rgba == nil {
 			return ""
@@ -63,6 +65,16 @@ func stickerArt(msg *messages.Message, maxWidth int) string {
 			}()
 		}
 		return ""
+	}
+	if kitty.on {
+		cols, rows := kitty.box(1, 1, size, size/2)
+		px := min(512, cols*kitty.cellW) // stickers are 512 pixels square
+		return kitty.art(fmt.Sprintf("%s@%dx%d", msg.Id, cols, rows), cols, rows, msg.FromMe, func() (image.Image, error) {
+			if p := decodeSticker(path, px); p.rgba != nil {
+				return p.image(), nil
+			}
+			return nil, errors.New("can't decode this sticker")
+		})
 	}
 	if _, busy := stickerDecoding.LoadOrStore(msg.Id, true); !busy {
 		id, chat := msg.Id, msg.ChatId

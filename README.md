@@ -23,7 +23,7 @@ Both download the latest [release](https://github.com/nassifdu/whatscli/releases
 Optional, for media:
 
 - **ffmpeg** plays voice notes and audio (with speed and seeking) and draws stickers. `mpv` works for audio too. `brew install ffmpeg`, `sudo apt install ffmpeg`, or `winget install ffmpeg`.
-- **jp2a** for the `s` (show image) command; without it whatscli draws the image itself.
+- **jp2a** for the `s` (show image) command in terminals without Kitty graphics; without it whatscli draws the image itself.
 
 ### On Windows
 
@@ -128,6 +128,8 @@ Settings live in `whatscli.config`:
 | `receipts` | `[ui]` | marks next to your messages: `off`, `circles`, `checks`, `dots`, `arrows`, `ticks`. Also `/receipts <name>` |
 | `chat_sidebar_width` | `[ui]` | width of the chat list |
 | `stickers`, `images` | `[ui]` | draw them in the chat, or just label them (`/stickers`, `/images`) |
+| `graphics` | `[ui]` | `auto` (default) draws real images in Ghostty and Kitty and half blocks elsewhere, including inside tmux; `kitty` or `blocks` forces one |
+| `photo_cache_mb` | `[ui]` | most disk space for photos fetched to show in the chat (200). They are only fetched when real images are drawn |
 | `history_sync_days` | `[general]` | how much history a newly linked device asks for (365) |
 | `audio_command` | `[general]` | the audio player to use |
 | `enable_notifications` | `[general]` | desktop notifications; `use_terminal_bell` rings the bell instead |
@@ -146,7 +148,7 @@ Settings live in `whatscli.config`:
 - New interface: no boxes, the terminal's background, tabs, messages grouped by sender with day separators, your messages in tinted panels, an input panel, a footer with key hints, and eight themes.
 - History saved locally, with older messages fetched from the phone when a chat has few.
 - Voice notes with waveforms, progress, click-to-seek, speed and auto-play; audio plays in the background.
-- Stickers and images drawn in the chat; reactions; replies with quotes; delivery receipts; the status feed.
+- Stickers and images drawn in the chat, as real images in Ghostty and Kitty (opening a chat fetches its photos); reactions; replies with quotes; delivery receipts; the status feed.
 - Mouse support, a multi-line input, and much faster loading.
 - The dot on the wordmark's i blinks while anything loads: connecting, catching up, syncing history, fetching older messages, downloading media.
 - Fixes for emoji that shifted rows, names that didn't match your contacts, the view jumping to the bottom while you read older messages, duplicate chats for the same person, and chats read on the phone staying unread.

@@ -19,6 +19,7 @@ Fork of normen/whatscli: a terminal WhatsApp client in Go on whatsmeow, with a t
 - `main.go`: tview layout (header, chat list, rule, messages, input panel, footer), key handling, commands.
 - `render.go`: text rendering for messages, chat names and subtitles, help callouts.
 - `mouse.go`, `audio.go`, `image.go`, `sticker.go`, `status.go`: the features their names say.
+- `kitty.go`: real images in Ghostty/Kitty. Images are placeholder text cells whose colour is the image's number; `afterDraw` sends the visible ones. `messages/photos.go` fetches the open chat's photos into a capped cache.
 - `messages/`: session manager (whatsmeow), SQLite storage, LID to phone-number chat merging.
 - `config/`: settings and themes. Colours come from `config.T` (Fg, Muted, Subtle, Accent, Accent2, Unread, Ok, Err, Panel); never hard-code colours.
 - `third_party/uniseg`: patched rivo/uniseg, wired in with a go.mod replace.
@@ -29,4 +30,5 @@ Fork of normen/whatscli: a terminal WhatsApp client in Go on whatsmeow, with a t
 
 - tview calls a widget's SetMouseCapture before checking the event is inside it: every capture must check InRect.
 - tview measures widths with uniseg, tcell with go-runewidth. Flags, standalone zero-width characters and some symbols disagree and shift rows. Pass display text through `clean()`.
+- A full repaint clears the terminal's images: call `syncScreen()`, never `app.Sync()`.
 - Chat kinds come from the JID: `@g.us` group (IsCommunity for communities), `@newsletter` channel, `@broadcast` broadcast list, `status@broadcast` the status feed, otherwise a contact.

@@ -41,6 +41,7 @@ type SessionManager struct {
 	selectGen       uint64
 	uiHandler       UiMessageHandler
 	busy            *busyTracker
+	photos          *photoQueue
 	client          *whatsmeow.Client
 	container       *sqlstore.Container
 	BatteryChannel  chan BatteryMsg
@@ -73,6 +74,7 @@ func (sm *SessionManager) Init(handler UiMessageHandler) {
 	sm.historyRequested = make(map[string]bool)
 	sm.uiHandler = handler
 	sm.busy = newBusyTracker(handler.SetBusy)
+	sm.photos = sm.newPhotoQueue()
 	sm.BatteryChannel = make(chan BatteryMsg, 10)
 	sm.StatusChannel = make(chan StatusMsg, 10)
 	sm.CommandChannel = make(chan Command, 10)

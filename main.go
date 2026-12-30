@@ -451,8 +451,10 @@ func main() {
 	app.SetAfterDrawFunc(func(screen tcell.Screen) {
 		lastScreen = screen
 		tintSelectedChat(screen)
+		layout := kitty.setup(screen)
+		kitty.afterDraw(screen, textView)
 		_, _, w, _ := textView.GetInnerRect()
-		if w > 0 && w != renderWidth {
+		if w > 0 && (w != renderWidth || layout) {
 			renderWidth = w
 			if currentReceiver.Id != "" {
 				renderScreen(curRegions, hiddenCount)
@@ -682,6 +684,7 @@ func quitApp() {
 	case sessionManager.CommandChannel <- messages.Command{"disconnect", nil}:
 	default:
 	}
+	kitty.clear()
 	app.Stop()
 }
 
@@ -879,7 +882,7 @@ func LoadShortcuts() {
 	}
 	if config.Config.Keymap.Redraw != "" {
 		if err := keyBindings.Set(config.Config.Keymap.Redraw, func(ev *tcell.EventKey) *tcell.EventKey {
-			app.Sync()
+			syncScreen()
 			return nil
 		}); err != nil {
 			PrintErrorMsg("redraw:", err)
@@ -1313,13 +1316,19 @@ func PrintErrorMsg(text string, err error) {
 
 // prints an image attachment to the TextView (by message id)
 func PrintImage(path string) {
+	if art := kittyFileArt(path); art != "" {
+		endCallout()
+		out("\n" + art + "\n")
+		textView.ScrollToEnd()
+		return
+	}
 	var err error
 	cmdParts := strings.Fields(config.Config.General.ShowCommand)
 	if len(cmdParts) == 0 || !commandExists(cmdParts[0]) {
 		// no (or no installed) show_command: draw it ourselves
 		if art, err := fullImageArt(path); err == nil {
 			endCallout()
-			fmt.Fprint(textView, "\n"+art+"\n")
+			out("\n" + art + "\n")
 			textView.ScrollToEnd()
 		} else {
 			PrintError(err)
@@ -1390,7 +1399,7 @@ func SetDisplayedChat(wid messages.Chat) {
 		activeTab = t
 		rebuildChatList(false)
 	}
-	app.Sync() // repaint fully: clears anything a wide character left behind
+	syncScreen() // repaint fully: clears anything a wide character left behind
 	textView.Highlight()
 	textView.Clear()
 	endCallout()
@@ -1421,6 +1430,30 @@ func markChatSelected(prevId, newId string) {
 // number of older messages left out of the current screen
 var hiddenCount int
 
+// the line each message on screen starts on, as of the last renderScreen
+var messageRows map[string]int
+
+// draws the open chat again after an image arrived, which can change the
+// height of messages: whoever is reading further up stays at the same message
+func rerenderInPlace() {
+	row, _ := textView.GetScrollOffset()
+	end := atBottom() && currentReceiver.Id != messages.STATUSSUFFIX
+	top, topRow := "", -1
+	for id, r := range messageRows {
+		if r <= row && r > topRow {
+			top, topRow = id, r
+		}
+	}
+	renderScreen(curRegions, hiddenCount)
+	if end || len(textView.GetHighlights()) > 0 {
+		return
+	}
+	if r, ok := messageRows[top]; ok {
+		row += r - topRow
+	}
+	textView.ScrollTo(row, 0)
+}
+
 // draws the given messages into the message view (UI goroutine only)
 func renderScreen(msgs []messages.Message, hidden int) {
 	width := renderWidth
@@ -1445,6 +1478,7 @@ func renderScreen(msgs []messages.Message, hidden int) {
 	textView.Clear()
 	endCallout()
 	textView.SetText(b.String())
+	messageRows = regionRows(b.String())
 	// keep a selected message selected (and in view) across redraws
 	if len(sel) > 0 {
 		textView.Highlight(sel...)
@@ -1642,9 +1676,18 @@ func (u UiHandler) StickerReady(chatId string) {
 		app.QueueUpdateDraw(func() {
 			// stickers of the open chat; others are drawn when it opens
 			if len(curRegions) > 0 {
-				renderScreen(curRegions, hiddenCount)
+				rerenderInPlace()
 			}
 		})
+	})
+}
+
+// a photo was fetched: sharpen its preview, or draw it if there was none
+func (u UiHandler) PhotoReady(id, chatId string) {
+	go app.QueueUpdateDraw(func() {
+		if !kitty.refresh(id + "@") {
+			u.StickerReady(chatId)
+		}
 	})
 }
 
