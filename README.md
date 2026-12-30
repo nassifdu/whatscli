@@ -148,7 +148,8 @@ Settings live in `whatscli.config`:
 - Voice notes with waveforms, progress, click-to-seek, speed and auto-play; audio plays in the background.
 - Stickers and images drawn in the chat; reactions; replies with quotes; delivery receipts; the status feed.
 - Mouse support, a multi-line input, and much faster loading.
-- Fixes for emoji that shifted rows, names that didn't match your contacts, duplicate chats for the same person, and chats read on the phone staying unread.
+- The dot on the wordmark's i blinks while anything loads: connecting, catching up, syncing history, fetching older messages, downloading media.
+- Fixes for emoji that shifted rows, names that didn't match your contacts, the view jumping to the bottom while you read older messages, duplicate chats for the same person, and chats read on the phone staying unread.
 - Crashes are caught and written to `crash.log` in the config folder.
 
 ## Development

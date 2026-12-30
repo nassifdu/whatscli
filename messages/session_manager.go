@@ -40,6 +40,7 @@ type SessionManager struct {
 	receiverLock    sync.RWMutex
 	selectGen       uint64
 	uiHandler       UiMessageHandler
+	busy            *busyTracker
 	client          *whatsmeow.Client
 	container       *sqlstore.Container
 	BatteryChannel  chan BatteryMsg
@@ -71,6 +72,7 @@ func (sm *SessionManager) Init(handler UiMessageHandler) {
 	sm.storeErr = sm.db.OpenFile(config.GetMessagesFilePath())
 	sm.historyRequested = make(map[string]bool)
 	sm.uiHandler = handler
+	sm.busy = newBusyTracker(handler.SetBusy)
 	sm.BatteryChannel = make(chan BatteryMsg, 10)
 	sm.StatusChannel = make(chan StatusMsg, 10)
 	sm.CommandChannel = make(chan Command, 10)
@@ -248,6 +250,8 @@ func (sm *SessionManager) requestHistory(chatID string) error {
 	if _, err = client.SendPeerMessage(context.Background(), req); err != nil {
 		return fmt.Errorf("failed to request message history: %v", err)
 	}
+	// the phone answers with a history sync, or never
+	sm.busy.pulse("backlog", 20*time.Second)
 	return nil
 }
 
@@ -304,6 +308,8 @@ func (sm *SessionManager) login() error {
 
 func (sm *SessionManager) loginWithConnection(client *whatsmeow.Client) error {
 	sm.uiHandler.PrintText("connecting..")
+	sm.busy.start("connect")
+	defer sm.busy.stop("connect")
 	if client.IsConnected() {
 		client.Disconnect()
 		sm.sendStatus(false)
@@ -337,6 +343,7 @@ func (sm *SessionManager) loginWithConnection(client *whatsmeow.Client) error {
 }
 
 func (sm *SessionManager) loginWithQRCode(client *whatsmeow.Client) error {
+	sm.busy.stop("connect") // waiting for the scan, not loading
 	sm.uiHandler.PrintText("Please scan the QR code with your phone")
 	qrChan, err := client.GetQRChannel(context.Background())
 	if err != nil {
@@ -489,6 +496,7 @@ func (sm *SessionManager) disconnect() error {
 		sm.client.Disconnect()
 		sm.sendStatus(false)
 	}
+	sm.busy.stop("connect") // on purpose: not loading
 	return nil
 }
 
@@ -882,7 +890,9 @@ func (sm *SessionManager) fetchSticker(params []string) {
 		stickerFailed.Store(id, true)
 		return
 	}
+	sm.busy.start("sticker:" + id)
 	data, err := sm.client.Download(context.Background(), media)
+	sm.busy.stop("sticker:" + id)
 	if err != nil {
 		stickerFailed.Store(id, true) // usually expired media
 		return
@@ -1356,12 +1366,19 @@ func (eh *eventHandler) Handle(evt interface{}) {
 			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(chat))
 		}
 	case *events.OfflineSyncPreview:
+		// the missed messages follow; OfflineSyncCompleted ends it
+		eh.sm.busy.pulse("offline", 2*time.Minute)
 		debugLog("offline sync preview: total=%d messages=%d receipts=%d notifications=%d", v.Total, v.Messages, v.Receipts, v.Notifications)
+	case *events.OfflineSyncCompleted:
+		eh.sm.busy.stop("offline")
 	case *events.Connected:
+		eh.sm.busy.stop("connect")
 		eh.sm.sendStatus(true)
 	case *events.Disconnected:
+		eh.sm.busy.start("connect") // whatsmeow reconnects by itself
 		eh.sm.sendStatus(false)
 	case *events.LoggedOut:
+		eh.sm.busy.stop("connect")
 		eh.sm.sendStatus(false)
 		eh.sm.uiHandler.PrintText("Logged out: " + fmt.Sprintf("%v", v.Reason))
 	}
@@ -1465,6 +1482,9 @@ func (eh *eventHandler) readElsewhere(evt *events.Receipt) {
 }
 
 func (eh *eventHandler) handleHistorySync(evt *events.HistorySync) {
+	// chunks come in bursts with no end marker: busy until they stop coming
+	eh.sm.busy.pulse("history", 8*time.Second)
+	eh.sm.busy.stop("backlog")
 	if evt == nil || evt.Data == nil {
 		return
 	}
@@ -1804,7 +1824,9 @@ func (sm *SessionManager) downloadMessage(msg Message, preview bool) (string, er
 		return "", errors.New("not connected to WhatsApp")
 	}
 
+	sm.busy.start("download:" + msg.Id)
 	data, err := sm.client.Download(context.Background(), downloadable)
+	sm.busy.stop("download:" + msg.Id)
 	if err != nil {
 		return "", err
 	}

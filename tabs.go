@@ -121,7 +121,7 @@ func updateHeader() {
 		return
 	}
 	t := config.T
-	out := " " + "[" + config.Tag(t.BrandFg) + ":" + config.Tag(t.Brand) + ":b] whatscli [-:-:-]   "
+	out := " " + "[" + config.Tag(t.BrandFg) + ":" + config.Tag(t.Brand) + ":b] whatscl" + wordmarkI() + " [-:-:-]   "
 	x := 1 + 10 + 3
 	for i, n := range tabNames {
 		label := fg(t.Muted) + n + "[-]"

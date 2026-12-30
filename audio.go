@@ -274,7 +274,7 @@ func refreshAudioAsync() {
 			return
 		}
 		row, _ := textView.GetScrollOffset()
-		atEnd := row+textViewHeight() >= textView.GetOriginalLineCount()
+		atEnd := atBottom()
 		renderScreen(curRegions, hiddenCount)
 		if !atEnd || len(textView.GetHighlights()) > 0 {
 			textView.ScrollTo(row, 0)

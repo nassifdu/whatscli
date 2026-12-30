@@ -1478,22 +1478,19 @@ func (u UiHandler) NewMessage(msg messages.Message) {
 			renderScreen(curRegions, hiddenCount) // the feed is grouped, not appended to
 			return
 		}
+		follow := atBottom()
 		endCallout()
 		out(renderMessage(prev, &msg, width))
-		textView.ScrollToEnd()
+		if follow {
+			textView.ScrollToEnd()
+		}
 	})
 }
 
-func (u UiHandler) NewScreen(msgs []messages.Message) {
-	// big groups can hold thousands of messages: only render the latest ones
-	// (the rest stays stored) so switching chats stays instant
-	hidden := 0
-	if max := config.Config.General.MaxDisplayMessages; max > 0 && len(msgs) > max {
-		hidden = len(msgs) - max
-		// a copy, so the whole chat handed in can be freed
-		msgs = append([]messages.Message(nil), msgs[hidden:]...)
-	}
+func (u UiHandler) NewScreen(all []messages.Message) {
 	go app.QueueUpdateDraw(func() {
+		msgs, hidden, row, keep := screenWindow(all)
+		all = nil
 		if len(msgs) == 0 {
 			textView.Clear()
 			endCallout()
@@ -1506,7 +1503,41 @@ func (u UiHandler) NewScreen(msgs []messages.Message) {
 			return
 		}
 		renderScreen(msgs, hidden)
+		if keep && len(textView.GetHighlights()) == 0 {
+			textView.ScrollTo(row, 0)
+		}
 	})
+}
+
+// whether the message view shows its last line
+func atBottom() bool {
+	row, _ := textView.GetScrollOffset()
+	return row+textViewHeight() >= textView.GetWrappedLineCount()
+}
+
+// picks which messages of a chat to draw (UI goroutine only). Big groups can
+// hold thousands of messages: only the latest ones are drawn so switching
+// chats stays instant. When the chat on screen is redrawn (a receipt, a
+// reaction, synced history, a new message) while scrolled up, the drawing
+// starts at the same message as before and keep says to restore row, so the
+// view doesn't move.
+func screenWindow(all []messages.Message) (msgs []messages.Message, hidden, row int, keep bool) {
+	if max := config.Config.General.MaxDisplayMessages; max > 0 && len(all) > max {
+		hidden = len(all) - max
+	}
+	if len(all) > 0 && len(curRegions) > 0 && curRegions[0].ChatId == all[0].ChatId && !atBottom() {
+		first := curRegions[0].Id
+		for i := range all {
+			if all[i].Id == first {
+				hidden, keep = i, true
+				row, _ = textView.GetScrollOffset()
+				break
+			}
+		}
+	}
+	// a copy, so the whole chat handed in can be freed
+	msgs = append([]messages.Message(nil), all[hidden:]...)
+	return
 }
 
 // loads the chat data from storage to the TreeView
